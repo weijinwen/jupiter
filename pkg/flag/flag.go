@@ -77,20 +77,8 @@ func Parse() error {
 }
 
 // Lookup lookup flag value by name
-// priority: flag > default > env
 func (fs *FlagSet) Lookup(name string) *flag.Flag {
-	flag := fs.FlagSet.Lookup(name)
-	if flag != nil {
-		if flag.Value.String() == "" {
-			if env, ok := fs.environs[name]; ok {
-				_ = flag.Value.Set(env)
-			}
-		}
-		if flag.Value.String() == "" {
-			_ = flag.Value.Set(flag.DefValue)
-		}
-	}
-	return flag
+	return fs.FlagSet.Lookup(name)
 }
 
 // Parse parses provided flagset.
@@ -106,13 +94,31 @@ func (fs *FlagSet) Parse() error {
 		return err
 	}
 
+	visited := make(map[string]bool)
 	fs.FlagSet.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	// 命令行未显式传入时，应用环境变量（优先级：命令行 > 环境变量 > 默认值）
+	envSet := make(map[string]bool)
+	fs.FlagSet.VisitAll(func(f *flag.Flag) {
+		if visited[f.Name] {
+			return
+		}
+		if env := fs.environs[f.Name]; env != "" {
+			if err := f.Value.Set(env); err == nil {
+				envSet[f.Name] = true
+			}
+		}
+	})
+
+	fs.FlagSet.VisitAll(func(f *flag.Flag) {
+		if !visited[f.Name] && !envSet[f.Name] {
+			return
+		}
 		// do action hook after parse flagset
 		if action, ok := fs.actions[f.Name]; ok && action != nil {
 			action(f.Name, fs)
-		}
-		if env, ok := fs.environs[f.Name]; ok {
-			fs.environs[f.Name] = env
 		}
 	})
 

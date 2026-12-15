@@ -15,6 +15,7 @@
 package gorm
 
 import (
+	"errors"
 	"time"
 
 	"github.com/spf13/cast"
@@ -37,7 +38,9 @@ func RawConfig(key string) *Config {
 	config.Name = key
 
 	if err := cfg.UnmarshalKey(key, &config, cfg.TagName("toml")); err != nil {
-		xlog.Jupiter().Panic("unmarshal config", xlog.FieldErr(err), xlog.FieldName(key))
+		if !errors.Is(err, cfg.ErrInvalidKey) {
+			xlog.Jupiter().Panic("unmarshal config", xlog.FieldErr(err), xlog.FieldName(key))
+		}
 	}
 
 	if xdebug.IsDevelopmentMode() {
@@ -121,7 +124,8 @@ func (config *Config) MustSingleton() *gorm.DB {
 	}
 
 	db := dial(config.Name, config)
-
-	singleton.Store(constant.ModuleStoreGorm, config.Name, db)
+	if db != nil {
+		singleton.Store(constant.ModuleStoreGorm, config.Name, db)
+	}
 	return db
 }

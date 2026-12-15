@@ -16,6 +16,7 @@ package application
 
 import (
 	"context"
+	"reflect"
 	"sync"
 	"testing"
 	"time"
@@ -195,12 +196,6 @@ func TestApplication_Stop(t *testing.T) {
 	// 添加服务器
 	app.servers = append(app.servers, server1)
 
-	// 启动一个goroutine来处理cycle.Done()
-	go func() {
-		// 模拟cycle.Done()的行为
-		<-app.cycle.Done()
-	}()
-
 	// 停止应用
 	err := app.Stop()
 	assert.NoError(t, err)
@@ -253,7 +248,7 @@ func TestApplication_WithOptions(t *testing.T) {
 	}
 
 	app.WithOptions(WithConfigParser(customParser))
-	assert.Equal(t, conf.Unmarshaller(customParser), app.configParser)
+	assert.Equal(t, reflect.ValueOf(conf.Unmarshaller(customParser)).Pointer(), reflect.ValueOf(app.configParser).Pointer())
 
 	// 使用禁用选项
 	app.WithOptions(WithDisable(DisableParserFlag))

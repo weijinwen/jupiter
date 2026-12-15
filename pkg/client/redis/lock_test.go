@@ -28,6 +28,7 @@ func TestLock_Basic(t *testing.T) {
 
 	// 测试获取和释放锁
 	lock := client.NewDistributedLock("test_lock")
+	requireRedis(t)
 	ctx := context.Background()
 
 	// 获取锁
@@ -71,6 +72,7 @@ func TestLock_WithLock(t *testing.T) {
 		client.Del(context.Background(), "test_with_lock")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 	var executed bool
 	var mu sync.Mutex
@@ -103,6 +105,7 @@ func TestLock_TryWithLock(t *testing.T) {
 		client.Del(context.Background(), "test_try_with_lock")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 
 	// 先获取一个锁
@@ -147,6 +150,7 @@ func TestLock_Renew(t *testing.T) {
 		client.Del(context.Background(), "test_renew")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 	lock := client.NewDistributedLock("test_renew", &LockOptions{
 		Expiration: 2 * time.Second,
@@ -187,6 +191,7 @@ func TestLock_Concurrent(t *testing.T) {
 		client.Del(context.Background(), "test_concurrent")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 	var wg sync.WaitGroup
 	var counter int
@@ -235,6 +240,7 @@ func TestLock_Timeout(t *testing.T) {
 		client.Del(context.Background(), "test_timeout")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 
 	// 先获取一个锁
@@ -271,6 +277,7 @@ func TestLock_Expiration(t *testing.T) {
 		client.Del(context.Background(), "test_expiration")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 
 	// 获取一个短过期时间的锁
@@ -309,6 +316,7 @@ func TestLock_CustomOptions(t *testing.T) {
 		client.Del(context.Background(), "test_custom_options")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 
 	// 使用自定义选项创建锁
@@ -355,6 +363,7 @@ func TestLock_ConfigDefaultOptions(t *testing.T) {
 		client.Del(context.Background(), "test_config_default")
 	}()
 
+	requireRedis(t)
 	ctx := context.Background()
 
 	// 不指定选项，应该使用配置的默认值

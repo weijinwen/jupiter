@@ -3,10 +3,12 @@ package redis
 import (
 	"context"
 	"errors"
+	"strings"
 
 	"github.com/redis/go-redis/v9"
 	"github.com/samber/lo"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
+	"github.com/weijinwen/jupiter/pkg/core/ecode"
 	"go.uber.org/zap"
 
 	"github.com/weijinwen/jupiter/pkg/core/singleton"
@@ -61,43 +63,54 @@ func (config *Config) Build() (*Client, error) {
 }
 
 func (config *Config) build() (*Client, error) {
-	stubClient := redis.NewUniversalClient(&redis.UniversalOptions{
-		Addrs:        config.Addr,
-		Username:     config.Username,
-		Password:     config.Password,
-		DB:           config.DB,
-		MaxRetries:   config.MaxRetries,
-		DialTimeout:  config.DialTimeout,
-		ReadTimeout:  config.ReadTimeout,
-		WriteTimeout: config.WriteTimeout,
-		PoolSize:     config.PoolSize,
-		MinIdleConns: config.MinIdleConns,
-	})
-	for _, addr := range config.Addr {
-		stubClient.AddHook(fixedInterceptor(config.name, addr, config, config.logger))
-		if config.EnableMetric {
-			stubClient.AddHook(metricInterceptor(config.name, addr, config, config.logger))
-		}
-		if config.Debug {
-			stubClient.AddHook(debugInterceptor(config.name, addr, config, config.logger))
-		}
-
-		if config.EnableAccessLog {
-			stubClient.AddHook(accessInterceptor(config.name, addr, config, config.logger))
-		}
-
+	logger := config.logger
+	if logger == nil {
+		logger = xlog.Jupiter().Named(ecode.ModClientRedis)
 	}
+
+	stubClient := redis.NewUniversalClient(&redis.UniversalOptions{
+		Addrs:           config.Addr,
+		Username:        config.Username,
+		Password:        config.Password,
+		DB:              config.DB,
+		MaxRetries:      config.MaxRetries,
+		DialTimeout:     config.DialTimeout,
+		ReadTimeout:     config.ReadTimeout,
+		WriteTimeout:    config.WriteTimeout,
+		ConnMaxIdleTime: config.IdleTimeout,
+		PoolSize:        config.PoolSize,
+		MinIdleConns:    config.MinIdleConns,
+	})
+
+	// 指标/慢日志/调试/访问日志按客户端挂载一次即可，
+	// 多地址场景用逗号拼接作为地址标签，避免每个地址重复挂载整条 hook 链。
+	addrLabel := strings.Join(config.Addr, ",")
+	stubClient.AddHook(fixedInterceptor(config.name, addrLabel, config, logger))
+	if config.EnableMetric {
+		stubClient.AddHook(metricInterceptor(config.name, addrLabel, config, logger))
+	}
+	if config.Debug {
+		stubClient.AddHook(debugInterceptor(config.name, addrLabel, config, logger))
+	}
+	if config.EnableAccessLog {
+		stubClient.AddHook(accessInterceptor(config.name, addrLabel, config, logger))
+	}
+
 	if err := stubClient.Ping(context.Background()).Err(); err != nil {
+		_ = stubClient.Close()
 		if config.OnDialError == "panic" {
-			config.logger.Panic("redis stub client start err: " + err.Error())
+			logger.Panic("redis stub client start err: " + err.Error())
 		}
-		config.logger.Error("redis stub client start err", xlog.FieldErr(err))
+		logger.Error("redis stub client start err", xlog.FieldErr(err))
 		return nil, err
 	}
 
-	instances.Store(config.name, &storeRedis{
-		Client: stubClient,
-	})
+	// 同名实例重建时关闭旧连接池，避免泄漏。
+	if old, loaded := instances.Swap(config.name, &storeRedis{Client: stubClient}); loaded {
+		if oldStore, ok := old.(*storeRedis); ok && oldStore.Client != nil && oldStore.Client != stubClient {
+			_ = oldStore.Client.Close()
+		}
+	}
 	return &Client{
 		UniversalClient: stubClient,
 		config:          config,

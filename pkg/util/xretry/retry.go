@@ -26,11 +26,15 @@ func Do(attempts int, sleep time.Duration, f func() error) error {
 
 	if err := f(); err != nil {
 		if attempts--; attempts >= 0 {
-			// 使用局部随机数生成器
-			jitter := time.Duration(r.Int63n(int64(sleep)))
-			sleep = sleep + jitter/2
-			time.Sleep(sleep)
-			return Do(attempts, 2*sleep, f)
+			nextSleep := sleep
+			if sleep > 0 {
+				// 使用局部随机数生成器
+				jitter := time.Duration(r.Int63n(int64(sleep)))
+				sleep = sleep + jitter/2
+				time.Sleep(sleep)
+				nextSleep = 2 * sleep
+			}
+			return Do(attempts, nextSleep, f)
 		}
 		return err
 	}

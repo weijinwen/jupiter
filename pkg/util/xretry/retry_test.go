@@ -75,3 +75,13 @@ func TestDo(t *testing.T) {
 	}
 
 }
+
+func TestDoZeroSleep(t *testing.T) {
+	cnt := 0
+	err := Do(2, 0, func() error {
+		cnt++
+		return errors.New("fail")
+	})
+	assert.Error(t, err)
+	assert.Equal(t, 3, cnt)
+}

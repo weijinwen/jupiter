@@ -98,3 +98,43 @@ func TestCycleWithError(t *testing.T) {
 		t.Errorf("TestCycleClose error want: %v, ret: %v\r\n", want.Error(), err.Error())
 	}
 }
+
+func TestCycleErrorDoesNotBlockDone(t *testing.T) {
+	c := NewCycle()
+	c.Run(func() error {
+		return fmt.Errorf("run error")
+	})
+
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Done() blocked after task returned error")
+	}
+
+	// quit 关闭后仍可读取缓冲中的首个错误
+	c.Close()
+	if err := <-c.Wait(); err == nil || err.Error() != "run error" {
+		t.Errorf("want run error, got %v", err)
+	}
+}
+
+func TestCycleErrorAfterCloseDoesNotPanic(t *testing.T) {
+	c := NewCycle()
+	release := make(chan struct{})
+	c.Run(func() error {
+		<-release
+		return fmt.Errorf("late error")
+	})
+
+	c.Close()
+	close(release)
+
+	select {
+	case <-c.Done():
+	case <-time.After(time.Second):
+		t.Fatal("Done() blocked after late error")
+	}
+	if err := <-c.Wait(); err != nil {
+		t.Errorf("want nil after close, got %v", err)
+	}
+}

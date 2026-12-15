@@ -77,21 +77,25 @@ func open(options *Config) (*gorm.DB, error) {
 		metricInterceptor(),
 	)
 
-	return inner, err
+	return inner, nil
+}
+
+// knownErrorPrefixes 用于把错误信息收敛到有限的指标标签，避免 Prometheus 基数爆炸
+var knownErrorPrefixes = []string{
+	"record not found", "Error", "sql:", "context", "connection", "dial", "invalid", "mysql", "sqlite", "postgres",
 }
 
 // 收敛status，避免prometheus日志太多
 func getStatement(err string) string {
-	if !strings.HasPrefix(err, "Errord") {
-		return "Unknown"
+	for _, prefix := range knownErrorPrefixes {
+		if strings.HasPrefix(err, prefix) {
+			if idx := strings.Index(err, ":"); idx > 0 {
+				return err[:idx]
+			}
+			return prefix
+		}
 	}
-	slice := strings.Split(err, ":")
-	if len(slice) < 2 {
-		return "Unknown"
-	}
-
-	// 收敛错误
-	return slice[0]
+	return "Unknown"
 }
 
 type processor interface {

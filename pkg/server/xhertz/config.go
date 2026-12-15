@@ -34,6 +34,7 @@ const ModName = "server.hertz"
 type Config struct {
 	Host          string
 	Port          int
+	Deployment    string
 	Mode          string
 	DisableMetric bool
 	// ServiceAddress service address in registry info, default to 'Host:Port'
@@ -128,13 +129,13 @@ func (config *Config) loadTLS() *tls.Config {
 // Build create server instance, then initialize it with necessary interceptor
 func (config *Config) MustBuild() *Server {
 	server := newServer(config)
+	// 指标中间件置于最外层，保证 panic 被 recover 转为 500 后仍能记录指标
+	if !config.DisableMetric {
+		server.Use(metricServerInterceptor())
+	}
 	server.Use(recoverMiddleware(config.logger, config.SlowQueryThresholdInMilli))
 	if !config.DisableCORS {
 		server.Use(corsMiddleware(config.Cors))
-	}
-
-	if !config.DisableMetric {
-		server.Use(metricServerInterceptor())
 	}
 
 	return server

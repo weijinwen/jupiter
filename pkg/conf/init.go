@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 
 	"github.com/BurntSushi/toml"
+	"github.com/weijinwen/jupiter/pkg/core/constant"
 	"github.com/weijinwen/jupiter/pkg/core/hooks"
 	"github.com/weijinwen/jupiter/pkg/flag"
 	"gopkg.in/yaml.v3"
@@ -64,6 +65,8 @@ func init() {
 		if err := LoadFromDataSource(datasource, unmarshaler); err != nil {
 			log.Fatalf("load config from datasource[%s] failed: %v", configAddr, err)
 		}
+		// 环境变量优先级高于配置文件
+		defaultConfiguration.LoadEnvironments(fs.String("envPrefix"))
 		log.Printf("load config from datasource[%s] completely!", configAddr)
 
 		hooks.Do(hooks.Stage_AfterLoadConfig)
@@ -74,10 +77,14 @@ func init() {
 	}})
 
 	flag.Register(&flag.StringFlag{Name: "config-namespace", Usage: "--config-namespace=jupiter, 配置内建组件的默认命名空间, 默认是jupiter", Default: "jupiter", Action: func(key string, fs *flag.FlagSet) {
-		defaultGetOptions.Namespace = fs.String("config-namespace")
+		namespace := fs.String("config-namespace")
+		defaultGetOptions.Namespace = namespace
+		constant.SetConfigPrefix(namespace)
 	}})
 
 	flag.Register(&flag.BoolFlag{Name: "watch", Usage: "--watch, watch config change event", Default: false, EnvVar: "JUPITER_CONFIG_WATCH", Action: func(key string, fs *flag.FlagSet) {
 		log.Printf("load config watch: %v", fs.Bool(key))
 	}})
+
+	defaultConfiguration.LoadEnvironments(DefaultEnvPrefix)
 }

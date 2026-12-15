@@ -15,6 +15,7 @@
 package resty
 
 import (
+	"errors"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -82,7 +83,9 @@ func RawConfig(key string) *Config {
 	config.Name = key
 
 	if err := conf.UnmarshalKey(key, &config, conf.TagName("toml")); err != nil {
-		xlog.Jupiter().Panic("unmarshal config", xlog.FieldName(key), xlog.FieldExtMessage(config))
+		if !errors.Is(err, conf.ErrInvalidKey) {
+			xlog.Jupiter().Panic("unmarshal config", xlog.FieldName(key), xlog.FieldExtMessage(config))
+		}
 	}
 
 	if xdebug.IsDevelopmentMode() {

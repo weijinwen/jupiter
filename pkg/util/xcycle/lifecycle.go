@@ -22,6 +22,8 @@ import (
 // Cycle ..
 type Cycle struct {
 	mu      *sync.Mutex
+	errMu   sync.Mutex
+	closed  bool
 	wg      *sync.WaitGroup
 	done    chan struct{}
 	quit    chan error
@@ -36,7 +38,7 @@ func NewCycle() *Cycle {
 		mu:      &sync.Mutex{},
 		wg:      &sync.WaitGroup{},
 		done:    make(chan struct{}),
-		quit:    make(chan error),
+		quit:    make(chan error, 1),
 		closing: 0,
 		waiting: 0,
 	}
@@ -76,9 +78,23 @@ func (c *Cycle) Run(fn func() error) {
 	go func(c *Cycle) {
 		defer c.wg.Done()
 		if err := fn(); err != nil {
-			c.quit <- err
+			c.reportError(err)
 		}
 	}(c)
+}
+
+// reportError 非阻塞上报错误，避免阻塞 wg.Done 导致 Done 永不关闭；
+// Close 之后的上报直接丢弃，避免向已关闭的 quit 发送而 panic。
+func (c *Cycle) reportError(err error) {
+	c.errMu.Lock()
+	defer c.errMu.Unlock()
+	if c.closed {
+		return
+	}
+	select {
+	case c.quit <- err:
+	default:
+	}
 }
 
 // Done block and return a chan error
@@ -105,7 +121,10 @@ func (c *Cycle) Close() {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if atomic.CompareAndSwapUint32(&c.closing, 0, 1) {
+		c.errMu.Lock()
+		c.closed = true
 		close(c.quit)
+		c.errMu.Unlock()
 	}
 }
 

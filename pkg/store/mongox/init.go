@@ -5,13 +5,14 @@ import (
 
 	jsoniter "github.com/json-iterator/go"
 	"github.com/weijinwen/jupiter/pkg/core/application"
+	"github.com/weijinwen/jupiter/pkg/server/governor"
 	"go.mongodb.org/mongo-driver/mongo"
 )
 
 func init() {
 	// govern.RegisterStatSnapper("mongo", Stats)
 	// govern.RegisterConfSnapper("mongo", Configs)
-	http.HandleFunc("/debug/mongo/stats", func(w http.ResponseWriter, r *http.Request) {
+	governor.HandleFunc("/debug/mongo/stats", func(w http.ResponseWriter, r *http.Request) {
 		type mongoStatus struct {
 			application.RuntimeStats
 			Mongos map[string]any `json:"mongos"`

@@ -37,17 +37,19 @@ func metricInterceptor() Interceptor {
 			next(scope)
 			cost := time.Since(beg)
 
+			// 错误日志：不受指标开关影响
+			if scope.Error != nil {
+				if !errors.Is(scope.Error, gorm.ErrRecordNotFound) {
+					xlog.Jupiter().Error("mysql err", xlog.FieldErr(scope.Error), xlog.FieldName(dsn.DBName+"."+scope.Name()), xlog.FieldMethod(op))
+				} else {
+					xlog.Jupiter().Warn("record not found", xlog.FieldErr(scope.Error), xlog.FieldName(dsn.DBName+"."+scope.Name()), xlog.FieldMethod(op))
+				}
+			}
+
 			// 指标采集
 			if options.EnableMetric {
-				// error metric
 				if scope.Error != nil {
 					prome.LibHandleCounter.WithLabelValues(prome.TypeMySQL, dsn.DBName+"."+scope.Name(), dsn.Addr, getStatement(scope.Error.Error())).Inc()
-
-					if scope.Error != gorm.ErrRecordNotFound {
-						xlog.Jupiter().Error("mysql err", xlog.FieldErr(scope.Error), xlog.FieldName(dsn.DBName+"."+scope.Name()), xlog.FieldMethod(op))
-					} else {
-						xlog.Jupiter().Warn("record not found", xlog.FieldErr(scope.Error), xlog.FieldName(dsn.DBName+"."+scope.Name()), xlog.FieldMethod(op))
-					}
 				} else {
 					prome.LibHandleCounter.WithLabelValues(prome.TypeMySQL, dsn.DBName+"."+scope.Name(), dsn.Addr, "OK").Inc()
 				}

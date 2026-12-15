@@ -85,13 +85,14 @@ func DefaultLockOptions() *LockOptions {
 
 // distributedLock 分布式锁实现
 type distributedLock struct {
-	client     *Client
-	key        string
-	value      string
-	options    *LockOptions
-	mu         sync.Mutex
-	logger     *zap.Logger
-	renewTimer *time.Timer
+	client      *Client
+	key         string
+	value       string
+	options     *LockOptions
+	mu          sync.Mutex
+	logger      *zap.Logger
+	renewTimer  *time.Timer
+	renewCancel context.CancelFunc
 }
 
 // NewDistributedLock 创建一个新的分布式锁实例
@@ -212,11 +213,20 @@ func (dl *distributedLock) tryLock(ctx context.Context) (bool, error) {
 	}
 
 	if result {
-		// 成功获取锁，启动自动续约
-		dl.startAutoRenew(ctx)
+		// 成功获取锁，启动自动续约（使用独立生命周期，不绑定本次获取锁的上下文）
+		dl.startAutoRenewLocked()
 	}
 
 	return result, nil
+}
+
+// evalInt64 将 Lua 脚本结果安全转换为 int64，避免类型断言 panic。
+func evalInt64(result any) (int64, error) {
+	v, ok := result.(int64)
+	if !ok {
+		return 0, fmt.Errorf("unexpected redis eval result type: %T", result)
+	}
+	return v, nil
 }
 
 // Unlock 释放锁
@@ -225,7 +235,7 @@ func (dl *distributedLock) Unlock(ctx context.Context) error {
 	defer dl.mu.Unlock()
 
 	// 停止自动续约
-	dl.stopAutoRenew()
+	dl.stopAutoRenewLocked()
 
 	// 使用Lua脚本确保只有锁的持有者才能释放锁
 	script := `
@@ -243,7 +253,11 @@ func (dl *distributedLock) Unlock(ctx context.Context) error {
 	}
 
 	// 检查结果
-	if result.(int64) == 0 {
+	deleted, err := evalInt64(result)
+	if err != nil {
+		return err
+	}
+	if deleted == 0 {
 		dl.logger.Warn("尝试释放不持有的锁或锁已过期")
 		return errors.New("尝试释放不持有的锁或锁已过期")
 	}
@@ -254,28 +268,41 @@ func (dl *distributedLock) Unlock(ctx context.Context) error {
 
 // Renew 续约锁，延长锁的过期时间
 func (dl *distributedLock) Renew(ctx context.Context, expiration time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if expiration <= 0 {
+		return errors.New("续约时间必须大于 0")
+	}
+	expireMillis := expiration.Milliseconds()
+	if expireMillis <= 0 {
+		return errors.New("续约时间必须至少为 1 毫秒")
+	}
+
 	dl.mu.Lock()
 	defer dl.mu.Unlock()
 
-	// 使用Lua脚本确保只有锁的持有者才能续约
+	// 使用 Lua 脚本确保只有锁的持有者才能续约；使用 PEXPIRE 支持毫秒级过期时间
 	script := `
 		if redis.call("GET", KEYS[1]) == ARGV[1] then
-			return redis.call("EXPIRE", KEYS[1], ARGV[2])
+			return redis.call("PEXPIRE", KEYS[1], ARGV[2])
 		else
 			return 0
 		end
 	`
 
-	// 将秒数转换为字符串
-	expireSeconds := int(expiration.Seconds())
-	result, err := dl.client.Eval(ctx, script, []string{dl.key}, dl.value, expireSeconds).Result()
+	result, err := dl.client.Eval(ctx, script, []string{dl.key}, dl.value, expireMillis).Result()
 	if err != nil {
 		dl.logger.Error("续约锁失败", zap.Error(err))
 		return fmt.Errorf("续约锁失败: %w", err)
 	}
 
 	// 检查结果
-	if result.(int64) == 0 {
+	renewed, err := evalInt64(result)
+	if err != nil {
+		return err
+	}
+	if renewed == 0 {
 		dl.logger.Warn("尝试续约不持有的锁或锁已过期")
 		return errors.New("尝试续约不持有的锁或锁已过期")
 	}
@@ -306,9 +333,13 @@ func (dl *distributedLock) isLockedInternal() bool {
 	return value == dl.value
 }
 
-// startAutoRenew 启动自动续约
-func (dl *distributedLock) startAutoRenew(ctx context.Context) {
-	dl.stopAutoRenew() // 确保没有重复启动
+// startAutoRenewLocked 启动自动续约，调用方需持有 dl.mu。
+func (dl *distributedLock) startAutoRenewLocked() {
+	dl.stopAutoRenewLocked() // 确保没有重复启动
+
+	// 续约使用独立上下文，避免 Lock 返回后其上下文取消导致续约失效
+	renewCtx, cancel := context.WithCancel(context.Background())
+	dl.renewCancel = cancel
 
 	// 续约间隔为过期时间的1/3，确保有足够的安全边际
 	renewInterval := dl.options.Expiration / 3
@@ -318,24 +349,33 @@ func (dl *distributedLock) startAutoRenew(ctx context.Context) {
 
 	dl.renewTimer = time.AfterFunc(renewInterval, func() {
 		select {
-		case <-ctx.Done():
+		case <-renewCtx.Done():
 			return
 		default:
-			// 尝试续约
-			if err := dl.Renew(ctx, dl.options.Expiration); err != nil {
-				dl.logger.Error("自动续约失败", zap.Error(err))
-				// 续约失败，停止自动续约
-				return
-			}
-
-			// 续约成功，继续下一次续约
-			dl.startAutoRenew(ctx)
 		}
+
+		// 尝试续约（Renew 内部会加锁）
+		if err := dl.Renew(renewCtx, dl.options.Expiration); err != nil {
+			dl.logger.Error("自动续约失败", zap.Error(err))
+			return
+		}
+
+		dl.mu.Lock()
+		defer dl.mu.Unlock()
+		if renewCtx.Err() != nil {
+			return
+		}
+		// 续约成功，继续下一次续约
+		dl.startAutoRenewLocked()
 	})
 }
 
-// stopAutoRenew 停止自动续约
-func (dl *distributedLock) stopAutoRenew() {
+// stopAutoRenewLocked 停止自动续约，调用方需持有 dl.mu。
+func (dl *distributedLock) stopAutoRenewLocked() {
+	if dl.renewCancel != nil {
+		dl.renewCancel()
+		dl.renewCancel = nil
+	}
 	if dl.renewTimer != nil {
 		dl.renewTimer.Stop()
 		dl.renewTimer = nil

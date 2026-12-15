@@ -15,8 +15,10 @@
 package meilisearch
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"net/http"
 	"strings"
@@ -71,6 +73,32 @@ func NewMeiliSearchRoundTripper(name string, config *Config) *MeiliSearchRoundTr
 	}
 }
 
+// prepareBody 在重试场景下把请求体缓存下来，使每次重试都能重放。
+func (h *MeiliSearchRoundTripper) prepareBody(req *http.Request) error {
+	if h.config.Retry <= 0 || req.Body == nil || req.Body == http.NoBody {
+		return nil
+	}
+	if req.GetBody != nil {
+		return nil
+	}
+
+	body, err := io.ReadAll(req.Body)
+	if err != nil {
+		return err
+	}
+	_ = req.Body.Close()
+
+	req.GetBody = func() (io.ReadCloser, error) {
+		return io.NopCloser(bytes.NewReader(body)), nil
+	}
+	req.Body, err = req.GetBody()
+	if err != nil {
+		return err
+	}
+	req.ContentLength = int64(len(body))
+	return nil
+}
+
 func (h *MeiliSearchRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	var (
 		addr    = req.URL.String()
@@ -79,25 +107,38 @@ func (h *MeiliSearchRoundTripper) RoundTrip(req *http.Request) (*http.Response, 
 		beg     = time.Now()
 	)
 
+	if err := h.prepareBody(req); err != nil {
+		return nil, fmt.Errorf("request body: %w", err)
+	}
+
 	var resp *http.Response
 	var err error
 
 	err = xretry.Do(h.config.Retry, h.config.RetryWaitTime, func() error {
+		// 每次尝试都用独立副本，避免上一次尝试消耗掉请求体
 		reqCopy := req.Clone(req.Context())
+		if req.GetBody != nil {
+			body, bodyErr := req.GetBody()
+			if bodyErr != nil {
+				return errors.New("request failed: " + bodyErr.Error())
+			}
+			reqCopy.Body = body
+		}
 
 		resp, err = h.Transport.RoundTrip(reqCopy)
 		if err != nil {
-			if h.config.EnableMetric {
-				prome.ClientHandleCounter.WithLabelValues(prome.TypeMeiliSearch, h.name, method, hostURL, getStatement(err.Error())).Inc()
-			}
+			resp = nil
 			return errors.New("request failed: " + err.Error())
 		}
 
 		if resp.StatusCode >= 500 {
-			err = fmt.Errorf("server error with status code: %d", resp.StatusCode)
-			if h.config.EnableMetric {
-				prome.ClientHandleCounter.WithLabelValues(prome.TypeMeiliSearch, h.name, method, hostURL, getStatement(err.Error())).Inc()
-			}
+			// 重试前必须释放连接并清空响应，避免泄漏和返回已关闭的响应
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+			statusCode := resp.StatusCode
+			resp = nil
+
+			err = fmt.Errorf("server error with status code: %d", statusCode)
 			return errors.New("server error: " + err.Error())
 		}
 

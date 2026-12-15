@@ -1,6 +1,7 @@
 package redis
 
 import (
+	"errors"
 	"time"
 
 	"github.com/spf13/cast"
@@ -57,7 +58,7 @@ type Config struct {
 	EnableAccessLog bool `json:"enableAccessLog" toml:"enableAccessLog"`
 
 	// OnDialError panic|error
-	OnDialError string `json:"level"`
+	OnDialError string `json:"level" toml:"level"`
 
 	// 分布式锁配置
 	// 默认锁过期时间
@@ -109,7 +110,9 @@ func RawConfig(key string) *Config {
 	var config = DefaultConfig()
 
 	if err := cfg.UnmarshalKey(key, &config, cfg.TagName("toml")); err != nil {
-		config.logger.Panic("unmarshal config:"+key, xlog.FieldErr(err), xlog.FieldName(key), xlog.FieldExtMessage(config))
+		if !errors.Is(err, cfg.ErrInvalidKey) {
+			config.logger.Panic("unmarshal config:"+key, xlog.FieldErr(err), xlog.FieldName(key), xlog.FieldExtMessage(config))
+		}
 	}
 
 	config.name = key

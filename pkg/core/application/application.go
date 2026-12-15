@@ -180,7 +180,7 @@ func (app *Application) clean() {
 // Stop application immediately after necessary cleanup
 func (app *Application) Stop() (err error) {
 	app.stopOnce.Do(func() {
-		app.stopped <- struct{}{}
+		close(app.stopped)
 		app.runHooks(hooks.Stage_BeforeStop)
 		//stop servers
 		for _, s := range app.servers {
@@ -203,7 +203,7 @@ func (app *Application) Stop() (err error) {
 // GracefulStop application after necessary cleanup
 func (app *Application) GracefulStop(ctx context.Context) (err error) {
 	app.stopOnce.Do(func() {
-		app.stopped <- struct{}{}
+		close(app.stopped)
 		app.runHooks(hooks.Stage_BeforeStop)
 		//stop servers
 		for _, s := range app.servers {
@@ -264,7 +264,12 @@ func (app *Application) parseFlags() error {
 		return nil
 	}
 
-	return flag.Parse()
+	if err := flag.Parse(); err != nil {
+		return err
+	}
+	// 未传 --config 时也触发 OnLoaded，保证依赖默认值的组件完成初始化
+	conf.EnsureLoaded()
+	return nil
 }
 
 func (app *Application) isDisable(d Disable) bool {

@@ -131,21 +131,18 @@ func (h *ElasticsearchRoundTripper) RoundTrip(req *http.Request) (*http.Response
 
 		resp, err = h.Transport.RoundTrip(reqCopy)
 		if err != nil {
-			if h.config.EnableMetric {
-				prome.ClientHandleCounter.WithLabelValues(prome.TypeElasticsearch, h.name, method, hostURL, getStatement(err.Error())).Inc()
-			}
+			resp = nil
 			return errors.New("request failed: " + err.Error())
 		}
 
 		if resp.StatusCode >= 500 {
-			// 重试前必须释放连接，否则会泄漏
+			// 重试前必须释放连接并清空响应，避免返回 body 已关闭的响应
 			_, _ = io.Copy(io.Discard, resp.Body)
 			_ = resp.Body.Close()
+			statusCode := resp.StatusCode
+			resp = nil
 
-			err = fmt.Errorf("server error with status code: %d", resp.StatusCode)
-			if h.config.EnableMetric {
-				prome.ClientHandleCounter.WithLabelValues(prome.TypeElasticsearch, h.name, method, hostURL, getStatement(err.Error())).Inc()
-			}
+			err = fmt.Errorf("server error with status code: %d", statusCode)
 			return errors.New("server error: " + err.Error())
 		}
 

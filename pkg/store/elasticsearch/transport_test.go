@@ -23,8 +23,11 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/weijinwen/jupiter/pkg/core/metric"
 )
 
 func newTestConfig(name string) *Config {
@@ -97,11 +100,44 @@ func TestRoundTripper_RetryExhausted(t *testing.T) {
 	req, err := http.NewRequest(http.MethodGet, server.URL+"/_search", nil)
 	require.NoError(t, err)
 
-	_, err = transport.RoundTrip(req)
+	resp, err := transport.RoundTrip(req)
 	require.Error(t, err)
+	assert.Nil(t, resp, "重试耗尽后不应返回 body 已关闭的响应")
 
 	// retry=2 表示首次尝试 + 2 次重试
 	assert.Equal(t, int32(3), atomic.LoadInt32(&attempts))
+}
+
+func TestRoundTripper_MetricCountedOnceOnFailure(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+
+	config := newTestConfig("test-metric-once")
+	config.EnableMetric = true
+	config.Retry = 2
+	transport := NewElasticsearchRoundTripper(config.Name, config)
+
+	counter := metric.ClientHandleCounter.WithLabelValues(metric.TypeElasticsearch, config.Name, http.MethodGet, "_search", "server error")
+	before := counterValue(t, counter)
+
+	req, err := http.NewRequest(http.MethodGet, server.URL+"/_search", nil)
+	require.NoError(t, err)
+
+	resp, err := transport.RoundTrip(req)
+	require.Error(t, err)
+	assert.Nil(t, resp)
+	require.Equal(t, "server error", getStatement(err.Error()))
+
+	assert.Equal(t, before+1, counterValue(t, counter), "一次最终失败只应计一次指标")
+}
+
+func counterValue(t *testing.T, c prometheus.Counter) float64 {
+	t.Helper()
+	var m dto.Metric
+	require.NoError(t, c.Write(&m))
+	return m.GetCounter().GetValue()
 }
 
 func TestRoundTripper_ReplayBodyOnRetry(t *testing.T) {

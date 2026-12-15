@@ -33,9 +33,9 @@ import (
 func recoverMiddleware(logger *xlog.Logger, slowQueryThresholdInMilli int64) hzapp.HandlerFunc {
 	return func(c context.Context, ctx *hzapp.RequestContext) {
 		beg := time.Now()
-		fields := make([]xlog.Field, 0, 8)
 		var brokenPipe bool
 		defer func() {
+			fields := make([]xlog.Field, 0, 12)
 			fields = append(fields, zap.Float64("cost", time.Since(beg).Seconds()))
 			if slowQueryThresholdInMilli > 0 {
 				if cost := int64(time.Since(beg)) / 1e6; cost > slowQueryThresholdInMilli {
@@ -51,15 +51,26 @@ func recoverMiddleware(logger *xlog.Logger, slowQueryThresholdInMilli int64) hza
 						}
 					}
 				}
-				fields = append(fields, zap.ByteString("stack", debug.Stack()))
-				fields = append(fields, zap.String("err", fmt.Sprint(rec)))
-				logger.Error("access", fields...)
-				if brokenPipe {
-					_ = ctx.Error(fmt.Errorf("%v", rec))
-					ctx.Abort()
-					return
+				err, ok := rec.(error)
+				if !ok {
+					err = fmt.Errorf("%v", rec)
 				}
-				ctx.AbortWithStatus(http.StatusInternalServerError)
+				if brokenPipe {
+					_ = ctx.Error(err)
+					ctx.Abort()
+				} else {
+					ctx.AbortWithStatus(http.StatusInternalServerError)
+				}
+				fields = append(fields,
+					zap.String("method", string(ctx.Method())),
+					zap.Int("code", ctx.Response.StatusCode()),
+					zap.String("host", string(ctx.Host())),
+					zap.String("path", string(ctx.Path())),
+					zap.String("ip", ctx.ClientIP()),
+					zap.ByteString("stack", debug.Stack()),
+					zap.String("err", err.Error()),
+				)
+				logger.Error("access", fields...)
 				return
 			}
 			fields = append(fields,
@@ -69,6 +80,7 @@ func recoverMiddleware(logger *xlog.Logger, slowQueryThresholdInMilli int64) hza
 				zap.String("host", string(ctx.Host())),
 				zap.String("path", string(ctx.Path())),
 				zap.String("ip", ctx.ClientIP()),
+				zap.String("err", ctx.Errors.String()),
 			)
 			logger.Info("access", fields...)
 		}()
@@ -79,11 +91,16 @@ func recoverMiddleware(logger *xlog.Logger, slowQueryThresholdInMilli int64) hza
 func metricServerInterceptor() hzapp.HandlerFunc {
 	return func(c context.Context, ctx *hzapp.RequestContext) {
 		beg := time.Now()
+		defer func() {
+			path := ctx.FullPath()
+			if path == "" {
+				path = "unknown"
+			}
+			method := string(ctx.Method()) + "." + path
+			aid := string(ctx.GetHeader("AID"))
+			metric.ServerHandleHistogram.Observe(time.Since(beg).Seconds(), metric.TypeHTTP, method, aid)
+			metric.ServerHandleCounter.Inc(metric.TypeHTTP, method, aid, http.StatusText(ctx.Response.StatusCode()))
+		}()
 		ctx.Next(c)
-		path := string(ctx.Path())
-		method := string(ctx.Method())
-		aid := string(ctx.GetHeader("AID"))
-		metric.ServerHandleHistogram.Observe(time.Since(beg).Seconds(), metric.TypeHTTP, method+"."+path, aid)
-		metric.ServerHandleCounter.Inc(metric.TypeHTTP, method+"."+path, aid, http.StatusText(ctx.Response.StatusCode()))
 	}
 }

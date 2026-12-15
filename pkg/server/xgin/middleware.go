@@ -45,8 +45,16 @@ func recoverMiddleware(logger *xlog.Logger, slowQueryThresholdInMilli int64) gin
 func metricServerInterceptor() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		beg := time.Now()
+		defer func() {
+			path := c.FullPath()
+			if path == "" {
+				path = "unknown"
+			}
+			method := c.Request.Method + "." + path
+			aid := extractAID(c)
+			metric.ServerHandleHistogram.Observe(time.Since(beg).Seconds(), metric.TypeHTTP, method, aid)
+			metric.ServerHandleCounter.Inc(metric.TypeHTTP, method, aid, http.StatusText(c.Writer.Status()))
+		}()
 		c.Next()
-		metric.ServerHandleHistogram.Observe(time.Since(beg).Seconds(), metric.TypeHTTP, c.Request.Method+"."+c.Request.URL.Path, extractAID(c))
-		metric.ServerHandleCounter.Inc(metric.TypeHTTP, c.Request.Method+"."+c.Request.URL.Path, extractAID(c), http.StatusText(c.Writer.Status()))
 	}
 }

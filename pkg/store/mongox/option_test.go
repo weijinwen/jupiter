@@ -2,7 +2,7 @@ package mongox
 
 import (
 	"bytes"
-	"reflect"
+	"os"
 	"testing"
 	"time"
 
@@ -12,73 +12,46 @@ import (
 )
 
 func TestMain(m *testing.M) {
-	conf.LoadFromReader(bytes.NewBufferString(`
+	_ = conf.LoadFromReader(bytes.NewBufferString(`
 	[jupiter.mongo.demo]
 		dsn = ""
 		socketTimeout = "5s"
 		poolLimit = 100
 	`), toml.Unmarshal)
+	os.Exit(m.Run())
 }
 
 func TestStdConfig(t *testing.T) {
-	type args struct {
-		name string
+	want := Config{
+		Name:          constant.ConfigKey("mongo.demo"),
+		DSN:           "",
+		SocketTimeout: time.Second * 5,
+		PoolLimit:     100,
 	}
-	tests := []struct {
-		name string
-		args args
-		want Config
-	}{
-		// TODO: Add test cases.
-		{
-			name: "std config",
-			args: args{
-				name: "demo",
-			},
-			want: Config{
-				Name:          "demo",
-				DSN:           "",
-				SocketTimeout: time.Second * 5,
-				PoolLimit:     100,
-			},
-		},
+	got := StdConfig("demo")
+	if got.Name != want.Name || got.DSN != want.DSN ||
+		got.SocketTimeout != want.SocketTimeout || got.PoolLimit != want.PoolLimit {
+		t.Errorf("StdConfig() = %+v, want %+v", got, want)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := StdConfig(tt.args.name); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("StdConfig() = %v, want %v", got, tt.want)
-			}
-		})
+	if got.logger == nil {
+		t.Errorf("StdConfig() logger is nil")
 	}
 }
 
 func TestRawConfig(t *testing.T) {
-	type args struct {
-		key string
+	key := constant.ConfigKey("mongo.demo")
+	want := Config{
+		Name:          key,
+		DSN:           "",
+		SocketTimeout: time.Second * 5,
+		PoolLimit:     100,
 	}
-	tests := []struct {
-		name string
-		args args
-		want Config
-	}{
-		// TODO: Add test cases.
-		{
-			name: "raw config",
-			args: args{
-				key: constant.ConfigKey("mongo.demo"),
-			},
-			want: Config{
-				DSN:           "",
-				SocketTimeout: time.Second * 5,
-				PoolLimit:     100,
-			},
-		},
+	got := RawConfig(key)
+	if got.Name != want.Name || got.DSN != want.DSN ||
+		got.SocketTimeout != want.SocketTimeout || got.PoolLimit != want.PoolLimit {
+		t.Errorf("RawConfig() = %+v, want %+v", got, want)
 	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			if got := RawConfig(tt.args.key); !reflect.DeepEqual(got, tt.want) {
-				t.Errorf("RawConfig() = %v, want %v", got, tt.want)
-			}
-		})
+	if got.logger == nil {
+		t.Errorf("RawConfig() logger is nil")
 	}
 }
