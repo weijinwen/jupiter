@@ -182,6 +182,37 @@ func main() {
 }
 ```
 
+## 版本化迁移
+
+`AutoMigrate` 不记录迁移版本；需要版本顺序、回滚与迁移记录时，推荐使用 `gormigrate`：
+
+```go
+import "github.com/go-gormigrate/gormigrate/v2"
+
+db := gorm.StdConfig("mysql_example").MustSingleton()
+
+migrations := []*gormigrate.Migration{
+  {
+    ID: "2026121601",
+    Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&Product{}) },
+    Rollback: func(tx *gorm.DB) error { return tx.Migrator().DropTable(&Product{}) },
+  },
+}
+
+m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
+if err := m.Migrate(); err != nil {
+  panic(err)
+}
+// 回滚最近一条已应用的迁移
+if err := m.RollbackLast(); err != nil {
+  panic(err)
+}
+```
+
+- 迁移记录默认保存在 `migrations` 表，可通过自定义 `gormigrate.Options` 修改表名/列名。
+- 迁移按切片顺序执行并跳过已应用 ID；`ID` 必须唯一。
+- 支持 `InitSchema`、`MigrateTo`、`RollbackLast`、`RollbackTo`，以及 `UseTransaction`、`ValidateUnknownMigrations` 等选项。
+
 ## 配置说明
 
 ### MySQL 配置示例

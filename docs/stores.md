@@ -48,6 +48,44 @@ for _, user := range users {
 }
 ```
 
+### 版本化迁移
+
+`AutoMigrate` 只负责结构同步，不记录版本。需要版本化、回滚和迁移记录时，推荐使用 [`gormigrate`](https://github.com/go-gormigrate/gormigrate)，直接传入 `pkg/store/gorm` 返回的 `*gorm.DB`：
+
+```go
+import "github.com/go-gormigrate/gormigrate/v2"
+
+db := gorm.StdConfig("mysql").MustSingleton()
+
+migrations := []*gormigrate.Migration{
+    {
+        ID: "2026121601",
+        Migrate: func(tx *gorm.DB) error {
+            return tx.AutoMigrate(&User{})
+        },
+        Rollback: func(tx *gorm.DB) error {
+            return tx.Migrator().DropTable(&User{})
+        },
+    },
+}
+
+m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
+if err := m.Migrate(); err != nil {
+    panic(err)
+}
+// 回滚最近一条已应用的迁移
+if err := m.RollbackLast(); err != nil {
+    panic(err)
+}
+```
+
+说明：
+
+- 迁移按切片顺序执行，已应用的 ID 会自动跳过；`ID` 在迁移列表内必须唯一。
+- 迁移记录默认写入 `migrations` 表（`id` 列），可通过自定义 `gormigrate.Options` 修改表名/列名，并支持 `UseTransaction`、`ValidateUnknownMigrations` 等选项。
+- 可在新库首次启动时使用 `m.InitSchema(func(tx *gorm.DB) error { ... })` 一次性建好全部表并直接标记所有迁移已执行。
+- 也支持 `MigrateTo(id)`、`RollbackLast()`、`RollbackTo(id)` 等按版本点操作。
+
 ### 配置选项
 
 ```toml
