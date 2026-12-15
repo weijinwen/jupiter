@@ -37,7 +37,7 @@ func init() {
 }
 
 func registerHandlers() {
-	http.HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
+	HandleFunc("/health", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(200)
 		_, _ = w.Write([]byte("SUCCESS"))
 	})
@@ -83,7 +83,7 @@ func registerHandlers() {
 		if r.URL.Query().Get("pretty") == "true" {
 			encoder.SetIndent("", "    ")
 		}
-		_ = encoder.Encode(collectStats())
+		_ = encoder.Encode(collectStatsCached())
 	})
 
 	HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {

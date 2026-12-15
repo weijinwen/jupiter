@@ -87,7 +87,7 @@ func Test_genkey(t *testing.T) {
 				module: constant.ModuleClientEtcd,
 				key:    "key",
 			},
-			want: "5key",
+			want: "5:key",
 		},
 	}
 	for _, tt := range tests {
@@ -96,5 +96,25 @@ func Test_genkey(t *testing.T) {
 				t.Errorf("genkey() = %v, want %v", got, tt.want)
 			}
 		})
+	}
+}
+
+func TestGenkeyNoCollision(t *testing.T) {
+	a := genkey(constant.Module(1), "23x")
+	b := genkey(constant.Module(12), "3x")
+	if a == b {
+		t.Fatalf("genkey collision: %q", a)
+	}
+}
+
+func TestStoreLoadIsolation(t *testing.T) {
+	Store(constant.Module(1), "23x", "first")
+	Store(constant.Module(12), "3x", "second")
+
+	if v, ok := Load(constant.Module(1), "23x"); !ok || v != "first" {
+		t.Fatalf("unexpected value for module 1: %v, %v", v, ok)
+	}
+	if v, ok := Load(constant.Module(12), "3x"); !ok || v != "second" {
+		t.Fatalf("unexpected value for module 12: %v, %v", v, ok)
 	}
 }

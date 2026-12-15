@@ -55,7 +55,7 @@ type Config struct {
 	ShutdownTimeout time.Duration
 	// DisableCORS 是否关闭默认跨域中间件
 	DisableCORS bool
-	// Cors 跨域配置，默认全部授权
+	// Cors 跨域配置，默认不启用；需显式配置 AllowOrigins、AllowOriginFunc 或 AllowAllOrigins 才会挂载 CORS 中间件
 	Cors CORSConfig
 
 	logger *xlog.Logger
@@ -134,7 +134,7 @@ func (config *Config) MustBuild() *Server {
 		server.Use(metricServerInterceptor())
 	}
 	server.Use(recoverMiddleware(config.logger, config.SlowQueryThresholdInMilli))
-	if !config.DisableCORS {
+	if !config.DisableCORS && corsEnabled(config.Cors) {
 		server.Use(corsMiddleware(config.Cors))
 	}
 

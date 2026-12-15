@@ -12,7 +12,8 @@ Jupiter 框架提供了丰富的存储组件，用于与各种数据库进行交
 
 ```go
 // 创建 GORM 数据库连接
-db := gorm.StdConfig("mysql").Build()
+// MustBuild 每次新建连接；MustSingleton 按配置名复用单例
+db := gorm.StdConfig("mysql").MustBuild()
 
 // 定义模型
 type User struct {
@@ -51,9 +52,9 @@ for _, user := range users {
 
 ```toml
 # MySQL 配置
-[database.mysql]
+[jupiter.database.mysql]
 # DSN 地址
-# MySQL: mysql://root:secret@tcp(127.0.0.1:3307)/mysql?timeout=20s&readTimeout=20s
+# MySQL: root:secret@tcp(127.0.0.1:3307)/mysql?timeout=20s&readTimeout=20s
 # PostgreSQL: postgres://user:password@host:port/dbname?sslmode=disable
 dsn = "root:secret@tcp(127.0.0.1:3306)/mysql?charset=utf8mb4&parseTime=True&loc=Local"
 # 调试开关
@@ -64,11 +65,11 @@ maxIdleConns = 10
 maxOpenConns = 100
 # 连接最大存活时间，默认 300s
 connMaxLifetime = "300s"
-# 拨号超时时间，默认 3s
+# 拨号超时时间，默认 3s（当前字段未生效）
 dialTimeout = "3s"
 # 慢日志阈值，默认 500ms
 slowThreshold = "500ms"
-# 创建连接的错误级别：panic 或 error
+# 创建连接的错误级别：panic 或 error（当前实现两分支均会 panic）
 level = "panic"
 # 重试次数，默认 2
 retry = 2
@@ -76,14 +77,15 @@ retry = 2
 retryWaitTime = "200ms"
 # 指标采集开关
 enableMetric = false
-# 自动使用影子表
+# 自动使用影子表（当前字段未生效）
 autoShadowTable = false
-# 记录错误 sql 时，是否打印包含参数的完整 sql 语句
+# 慢查询日志中，是否打印包含参数的完整 sql 语句
 detailSql = false
 
 # PostgreSQL 配置
-[database.postgres]
-dsn = "host=localhost user=gorm password=gorm dbname=gorm port=9920 sslmode=disable TimeZone=Asia/Shanghai"
+# 注意：仅识别 postgres:// 或 postgresql:// 前缀，其余写法会被当作 MySQL
+[jupiter.database.postgres]
+dsn = "postgres://gorm:password@localhost:9920/gorm?sslmode=disable&TimeZone=Asia/Shanghai"
 debug = false
 maxIdleConns = 10
 maxOpenConns = 100
@@ -98,8 +100,8 @@ autoShadowTable = false
 detailSql = false
 
 # SQLite 配置（纯 Go 驱动 github.com/glebarez/sqlite，无需 CGO）
-[database.sqlite]
-# 支持写法：file:data/app.db?cache=shared、data/app.db、:memory:、sqlite://data/app.db
+[jupiter.database.sqlite]
+# 支持写法：file:data/app.db?cache=shared、data/app.db、:memory:、:memory:?cache=shared、sqlite://data/app.db
 # 底层方言语义遵循 SQLite URI（如 ?_pragma=busy_timeout(5000)）
 dsn = "file::memory:?cache=shared"
 debug = false
@@ -116,7 +118,11 @@ autoShadowTable = false
 detailSql = false
 ```
 
-> **数据库类型识别**：GORM 存储根据 `dsn` 自动选择驱动——`postgres://` / `postgresql://` 走 PostgreSQL；以 `file:`、`sqlite://`、`sqlite3://` 开头，或以 `.db` / `.db3` / `.sqlite` / `.sqlite3` 结尾，或为 `:memory:` 时走 SQLite；其余一律按 MySQL 解析。
+> **数据库类型识别**：GORM 存储根据 `dsn` 自动选择驱动——`postgres://` / `postgresql://` 走 PostgreSQL；以 `file:`、`sqlite://`、`sqlite3://`、`:memory:` 开头，或以 `.db` / `.db3` / `.sqlite` / `.sqlite3` 结尾时走 SQLite；其余一律按 MySQL 解析（包括 PostgreSQL 的 `host=... user=...` keyword/value 形式，因此 PostgreSQL 必须使用 URL 前缀写法）。
+>
+> **配置键前缀**：`gorm.StdConfig("mysql")` 实际查找 `jupiter.database.mysql`。缺少 `jupiter.` 前缀时 `RawConfig` 会因 `UnmarshalKey` 失败直接 panic，而不是回落默认值。
+>
+> **日志与拦截器**：`enableMetric=true` 时记录 `LibHandleCounter` / `LibHandleHistogram` 指标（含成功、错误、耗时，错误类型当前固定为 `mysql`）；`slowThreshold > 0` 且耗时超过阈值时输出慢查询日志，`detailSql=true` 时慢查询日志会绑定参数打印完整 SQL；`debug=true` 等价于调用 `gorm.DB.Debug()`。
 >
 > **SQLite 并发提示**：SQLite 写操作是串行化的，建议把 `maxOpenConns` 设为较小值（如 1~4），并配合 `?_pragma=busy_timeout(5000)` 减少 `database is locked`；`:memory:` 模式下需 `cache=shared` 且保持连接复用，否则每次取新连接都会得到空库。
 
@@ -124,6 +130,10 @@ detailSql = false
 ### 模型定义
 
 ```go
+// 注意：Jupiter 的 pkg/store/gorm 只重导出了 DB、Model、ErrRecordNotFound，
+// 不导出 DeletedAt。这里的 gorm 指 gorm.io/gorm 包；若同时使用 Jupiter 的 gorm 包装包，
+// 请给其中一个起别名（如 gormio "gorm.io/gorm"），并使用 gormio.DeletedAt。
+
 // 基本模型
 type User struct {
     ID   uint   `gorm:"primaryKey"`
@@ -131,7 +141,7 @@ type User struct {
     Age  int    `gorm:"not null"`
     CreatedAt time.Time
     UpdatedAt time.Time
-    DeletedAt gorm.DeletedAt `gorm:"index"`
+    DeletedAt gormio.DeletedAt `gorm:"index"`
 }
 
 // 关联模型
@@ -150,7 +160,7 @@ type User struct {
     Roles     []Role   `gorm:"many2many:user_roles;"`
     CreatedAt time.Time
     UpdatedAt time.Time
-    DeletedAt gorm.DeletedAt `gorm:"index"`
+    DeletedAt gormio.DeletedAt `gorm:"index"`
 }
 
 type Role struct {
@@ -368,10 +378,10 @@ func (u *User) AfterUpdate(tx *gorm.DB) error {
 
 ```go
 // 创建 MongoDB 连接
-mongo := mongox.StdConfig("default").Build()
+client := mongox.StdConfig("default").Build()
 
 // 获取集合
-collection := mongo.Database("testdb").Collection("users")
+collection := client.Database("testdb").Collection("users")
 
 // 定义文档结构
 type User struct {
@@ -393,7 +403,7 @@ result, err := collection.InsertOne(context.Background(), user)
 if err != nil {
     panic(err)
 }
-fmt.Printf("插入ID: %s\n", result.InsertedID)
+fmt.Printf("插入ID: %v\n", result.InsertedID)
 
 // 查询文档
 var resultUser User
@@ -408,7 +418,7 @@ fmt.Printf("用户: %s, 年龄: %d\n", resultUser.Name, resultUser.Age)
 
 ```toml
 # MongoDB 配置
-[mongo.default]
+[jupiter.mongo.default]
 # DSN 地址（必填）
 dsn = "mongodb://localhost:27017"
 # Socket 超时时间，默认 5s
@@ -417,17 +427,19 @@ socketTimeout = "5s"
 poolLimit = 100
 
 # 副本集配置
-[mongo.replica_set]
+[jupiter.mongo.replica_set]
 dsn = "mongodb://localhost:27017,localhost:27018,localhost:27019/?replicaSet=rs0"
 socketTimeout = "5s"
 poolLimit = 100
 
 # 分片集群配置
-[mongo.sharded_cluster]
+[jupiter.mongo.sharded_cluster]
 dsn = "mongodb://mongos1:27017,mongos2:27017,mongos3:27017"
 socketTimeout = "5s"
 poolLimit = 100
 ```
+
+> **配置键与构建行为**：`mongox.StdConfig("default")` 实际查找 `jupiter.mongo.default`，缺少 `jupiter.` 前缀会直接 panic。`socketTimeout` 或 `poolLimit` 为 0 时 `Build()` 也会 panic。`Build()` 仅调用 `mongo.Connect`，不会 ping 或校验连通性；包内未封装 `Close`/`Disconnect`，需要自行持有 `*mongo.Client` 并调用 `Disconnect`。`/debug/mongo/stats` 路由注册在 `net/http` 的 `DefaultServeMux`，不在 governor 的 mux 上。
 
 ### 查询操作
 
@@ -555,7 +567,7 @@ fmt.Printf("删除文档数: %d\n", result.DeletedCount)
 
 ```go
 // 开始会话
-session, err := mongo.StartSession()
+session, err := client.StartSession()
 if err != nil {
     panic(err)
 }
@@ -601,21 +613,17 @@ if err != nil {
 
 ```go
 // GORM 连接池配置
-db := gorm.New(
-    gorm.WithConfig("mysql"),
-    gorm.WithMaxOpenConns(100),       // 最大打开连接数
-    gorm.WithMaxIdleConns(10),        // 最大空闲连接数
-    gorm.WithConnMaxLifetime(time.Hour), // 连接最大生存时间
-    gorm.WithConnMaxIdleTime(10*time.Minute), // 连接最大空闲时间
-)
+cfg := gorm.StdConfig("mysql")
+cfg.MaxOpenConns = 100        // 最大打开连接数
+cfg.MaxIdleConns = 10         // 最大空闲连接数
+cfg.ConnMaxLifetime = time.Hour // 连接最大生存时间
+db := cfg.MustBuild()         // 或 cfg.MustSingleton()
 
-// MongoDB 连接池配置
-mongo := mongox.New(
-    mongox.WithConfig("default"),
-    mongox.WithMaxPoolSize(100),      // 最大连接池大小
-    mongox.WithMinPoolSize(10),       // 最小连接池大小
-    mongox.WithMaxConnIdleTime(5*time.Minute), // 连接最大空闲时间
-)
+// MongoDB 连接池配置（仅支持最大连接池大小与 socket 超时）
+mcfg := mongox.StdConfig("default")
+mcfg.PoolLimit = 100
+mcfg.SocketTimeout = 5 * time.Second
+client := mcfg.Build()
 ```
 
 ### 2. 事务处理
@@ -641,7 +649,7 @@ if err != nil {
 }
 
 // MongoDB 事务
-session, err := mongo.StartSession()
+session, err := client.StartSession()
 if err != nil {
     panic(err)
 }

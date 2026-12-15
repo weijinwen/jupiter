@@ -8,6 +8,7 @@ import (
 
 	"github.com/weijinwen/jupiter/pkg/cache"
 	cfg "github.com/weijinwen/jupiter/pkg/conf"
+	"github.com/weijinwen/jupiter/pkg/core/constant"
 	"github.com/weijinwen/jupiter/pkg/xlog"
 	"go.uber.org/zap"
 )
@@ -31,7 +32,7 @@ func DefaultConfig() *Config {
 // StdConfig 返回标准配置
 func StdConfig(name string) *Config {
 	config := DefaultConfig()
-	key := "jupiter.xgolanglru." + name
+	key := constant.ConfigKey("xgolanglru." + name)
 	if err := cfg.UnmarshalKey(key, &config, cfg.TagName("toml")); err != nil {
 		xlog.Jupiter().Warn("localCache StdConfig unmarshal config",
 			zap.Error(err), zap.Any("key", key))

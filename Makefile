@@ -2,17 +2,29 @@ PROJECT_NAME := "jupiter"
 PKG := "github.com/weijinwen/jupiter"
 
 .DEFAULT_GOAL := help
-.PHONY: help unit-test covsh-unit golint
+.PHONY: help init build vet unit-test covsh-unit golint
+
+# Download module dependencies
+init:
+	go mod download
+
+# Build all packages
+build:
+	go build ./...
+
+# Run go vet on all packages
+vet:
+	go vet ./...
 
 # Run unit tests
 unit-test:
-	go test -race -coverprofile=coverage.txt -covermode=atomic ./...
+	go test -race -timeout 10m -coverprofile=coverage.txt -covermode=atomic ./...
 
 # View unit test coverage
 covsh-unit:
 	gocovsh --profile coverage.txt
 
-# Lint go files (requires golangci-lint: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest)
+# Lint go files (requires golangci-lint v2: go install github.com/golangci/golangci-lint/v2/cmd/golangci-lint@latest)
 golint:
 	golangci-lint run -v
 

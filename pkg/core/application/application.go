@@ -21,13 +21,12 @@ import (
 	"time"
 
 	//go-lint
-	_ "github.com/weijinwen/jupiter/pkg/conf/datasource/file"
-	_ "github.com/weijinwen/jupiter/pkg/conf/datasource/http"
 	_ "github.com/weijinwen/jupiter/pkg/core/autoproc"
 
-	"github.com/BurntSushi/toml"
 	"github.com/fatih/color"
 	"github.com/weijinwen/jupiter/pkg/conf"
+	_ "github.com/weijinwen/jupiter/pkg/conf/datasource/file"
+	_ "github.com/weijinwen/jupiter/pkg/conf/datasource/http"
 	"github.com/weijinwen/jupiter/pkg/core/ecode"
 	"github.com/weijinwen/jupiter/pkg/core/hooks"
 	"github.com/weijinwen/jupiter/pkg/core/signals"
@@ -52,10 +51,9 @@ type Application struct {
 	servers  []server.Server
 	logger   *xlog.Logger
 	// hooks        map[uint32]*xdefer.DeferStack
-	configParser conf.Unmarshaller
-	disableMap   map[Disable]bool
-	HideBanner   bool
-	stopped      chan struct{}
+	disableMap map[Disable]bool
+	HideBanner bool
+	stopped    chan struct{}
 }
 
 // New create a new Application instance
@@ -95,9 +93,8 @@ func (app *Application) initialize() {
 		app.smu = &sync.RWMutex{}
 		app.servers = make([]server.Server, 0)
 		app.logger = xlog.Jupiter()
-		app.configParser = toml.Unmarshal
 		app.disableMap = make(map[Disable]bool)
-		app.stopped = make(chan struct{})
+		app.stopped = make(chan struct{}, 1)
 		//private method
 
 		_ = app.parseFlags()

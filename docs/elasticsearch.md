@@ -14,7 +14,7 @@
 
 ## 配置说明
 
-配置键为 `jupiter.es.{name}`，注意必须带 `jupiter.` 前缀（由 `constant.ConfigKey` 拼接），否则会静默回落默认值。
+配置键为 `jupiter.es.{name}`，注意必须带 `jupiter.` 前缀（由 `constant.ConfigKey` 拼接），否则 `RawConfig` 会因 `UnmarshalKey` 失败直接 panic；只有键存在但省略部分字段时才使用默认值。
 
 ### 基本配置
 
@@ -34,7 +34,7 @@ apiKey = ""
 # 自定义 CA 证书（PEM 文件路径），连 HTTPS 自签集群时使用
 caCertFile = ""
 
-# 请求超时时间
+# 建连超时时间（传给 net.Dialer.Timeout，不是请求总超时）
 timeout = "3000ms"
 # 保持连接时间
 keepAlive = "30s"
@@ -51,7 +51,7 @@ maxConnsPerHost = 100
 # 响应头超时时间
 responseHeaderTimeout = "30s"
 
-# 是否启用调试模式
+# 是否启用调试模式（当前字段未生效）
 debug = false
 # 是否启用指标收集
 enableMetric = true
@@ -60,7 +60,7 @@ enableAccessLog = false
 # 慢查询阈值，0 表示不记录
 slowThreshold = "1s"
 
-# 创建连接失败时的处理方式："panic" 或 "error"
+# 创建连接失败时的处理方式（当前字段未生效）
 onDialError = "panic"
 # 重试次数
 retry = 2
@@ -77,8 +77,8 @@ client := elasticsearch.StdConfig("default").MustSingleton()
 // 非单例方式
 client, err := elasticsearch.StdConfig("default").Build()
 
-// 直接指定配置键
-config := elasticsearch.RawConfig("es.custom")
+// 直接指定配置键（RawConfig 按字面键查找，需传完整键，不会自动拼 jupiter. 前缀）
+config := elasticsearch.RawConfig("jupiter.es.custom")
 ```
 
 ### 重试机制说明
@@ -171,7 +171,7 @@ func main() {
 | `Delete()` | 删除索引 |
 | `AddDocument(id, doc)` | 添加/整条覆盖单个文档，`id` 为空则自动生成 |
 | `AddDocuments(docs, idField)` | 批量添加（bulk），`idField` 为作为 `_id` 的字段名 |
-| `UpdateDocument(id, doc)` | 按 id 局部更新 |
+| `UpdateDocument(id, doc)` | 按 id 局部更新（`doc` 为 `map[string]any` 时需自行写成 `map[string]any{"doc": ...}`；传结构体或其他值会自动包装 `{"doc": ...}`） |
 | `UpdateDocuments(docs, idField)` | 批量局部更新（bulk update） |
 | `GetDocument(id, &out)` | 按 id 获取文档，反序列化到 `out` |
 | `DocumentExists(id)` | 判断文档是否存在 |
@@ -193,9 +193,9 @@ result.Hits.Total.Relation // "eq" 或 "gte"
 result.Aggs              // 聚合结果原始 JSON
 result.Raw               // 完整响应原始 JSON
 
-result.UnmarshalHits(&out)  // 把 _source 反序列化为切片
-result.Source(i)            // 第 i 条命中的 _source
-result.Highlights(i)        // 第 i 条命中的 highlight
+result.UnmarshalHits(&out)  // 把 _source 反序列化为切片，out 需为切片指针
+source, ok := result.Source(i)      // 第 i 条命中的 _source；返回 (json.RawMessage, bool)
+highlight, ok := result.Highlights(i) // 第 i 条命中的 highlight；返回 (map[string][]string, bool)
 ```
 
 ### 批量结果
@@ -267,7 +267,8 @@ result, err := index.Search(query, &articles)
 ### 组合条件
 
 ```go
-// OR 组合进入 should，AND 组合进入 must
+// 多条件会生成嵌套 bool 子句（OR 用 should，AND 用 must）并作为整体追加到 filter；
+// 单条件直接平铺进 filter
 builder.AddFilterCondition(elasticsearch.FilterCondition{
     Operator: "OR",
     Filters: []elasticsearch.Filter{
@@ -298,7 +299,7 @@ type ArticleQuery struct {
 builder := elasticsearch.NewBuilder().AddFilterStruct(&ArticleQuery{Status: "published", MinViews: 100})
 ```
 
-tag 支持的修饰项：`op=`、`required`、`ignorezero`、`ignorezero=false`、`nested`、`datefmt=`、`group=`、`transform=`、`validate=`、`deps=`。零值字段默认被忽略。
+tag 实际生效的修饰项：`op=`、`required`、`ignorezero`、`ignorezero=false`、`nested`、`datefmt=`。零值字段默认被忽略。`group=`、`transform=`、`validate=`、`deps=` 目前仅被解析、未参与过滤逻辑；分组请使用 `AddFilterStructWithGroup`，校验/转换按字段名在 `RegisterValidator`/`RegisterTransformer` 中注册查找。
 
 ### 自定义校验与转换
 
@@ -322,9 +323,9 @@ builder := elasticsearch.NewBuilder().
 |---|---|
 | `ErrIndexNotFound` | 索引不存在（`index_not_found_exception`） |
 | `ErrDocumentNotFound` | 文档不存在 |
-| `ErrInvalidQuery` | 查询条件非法 |
-| `ErrSlowQuery` | 查询过慢（慢日志标记） |
-| `ErrMaxRetriesExceeded` | 超过最大重试次数 |
+| `ErrInvalidQuery` | 查询条件非法（当前仅在 `AddFilter` 内部被捕获并记录 warn，不会返回给调用方） |
+| `ErrSlowQuery` | 查询过慢（仅出现在慢日志的 error 字段中） |
+| `ErrMaxRetriesExceeded` | 超过最大重试次数（当前仅定义，包内未返回该错误） |
 
 ```go
 _, err := index.Search(query, &out)
@@ -340,12 +341,12 @@ if errors.Is(err, elasticsearch.ErrIndexNotFound) {
 - `client_handle_total{type="elasticsearch", name, method, server, code}`
 - `client_handle_seconds{type="elasticsearch", name, method, server}`
 
-其中 `name` 为配置名（即 `jupiter.es.{name}` 中的 `{name}`），`server` 为请求路径，`code` 为状态或收敛后的错误标签。
+其中 `name` 为完整配置键（`StdConfig("default")` 时为 `jupiter.es.default`，`RawConfig` 时为传入的键），`server` 为请求路径，`code` 为状态或收敛后的错误标签。
 
 ## 注意事项
 
-- **配置前缀**：必须写 `[jupiter.es.default]`，写 `[es.default]` 会静默回落默认值。
+- **配置前缀**：必须写 `[jupiter.es.default]`；写 `[es.default]` 时 `RawConfig` 会因配置键不存在而 panic，不会回落默认值。
 - **键名大小写**：多词键使用 camelCase（如 `slowThreshold`、`enableAccessLog`），conf 不处理下划线。
 - **批量主键**：`AddDocuments`/`UpdateDocuments` 的 `idField` 是文档字段名，会映射为 bulk 的 `_id`；传空则由 ES 自动生成。
 - **文档可见性**：写入后若需立刻可搜索，调用 `client.Refresh("articles")` 或索引配置 `refresh_interval`。
-- **ES 版本**：客户端为 v8，可通过兼容模式连接 ES 7（官方 `EnableCompatibilityMode`）。
+- **ES 版本**：客户端基于 `go-elasticsearch/v8`；Jupiter 的 `Config` 未暴露兼容模式开关，如需连接 ES 7 请直接使用官方客户端并设置 `EnableCompatibilityMode`。

@@ -27,7 +27,8 @@ type CORSConfig = hertzcors.Config
 
 func DefaultCORSConfig() CORSConfig {
 	config := hertzcors.DefaultConfig()
-	config.AllowAllOrigins = true
+	config.AllowAllOrigins = false
+	config.AllowOrigins = nil
 	config.AllowMethods = []string{
 		http.MethodGet,
 		http.MethodPost,
@@ -49,6 +50,10 @@ func DefaultCORSConfig() CORSConfig {
 	config.AllowCredentials = false
 	config.MaxAge = 12 * time.Hour
 	return config
+}
+
+func corsEnabled(config CORSConfig) bool {
+	return config.AllowAllOrigins || len(config.AllowOrigins) > 0 || config.AllowOriginFunc != nil
 }
 
 func corsMiddleware(config CORSConfig) hzapp.HandlerFunc {

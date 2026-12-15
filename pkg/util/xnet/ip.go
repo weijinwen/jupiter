@@ -18,6 +18,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"strconv"
 	"time"
 )
 
@@ -90,7 +91,7 @@ func GetIPs() (ips []string) {
 
 // IsPortAvailable checks if a port is available on the given host.
 func IsPortAvailable(host string, port int) bool {
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, err := net.Dial("tcp", addr)
 	if err != nil {
 		return true
@@ -101,7 +102,7 @@ func IsPortAvailable(host string, port int) bool {
 
 // IsTCPPortOpen checks if a TCP port is open on the given host.
 func IsTCPPortOpen(host string, port int) bool {
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, err := net.DialTimeout("tcp", addr, 3*time.Second)
 	if err != nil {
 		return false
@@ -112,7 +113,7 @@ func IsTCPPortOpen(host string, port int) bool {
 
 // IsUDPPortOpen checks if a UDP port is open on the given host.
 func IsUDPPortOpen(host string, port int) bool {
-	addr := fmt.Sprintf("%s:%d", host, port)
+	addr := net.JoinHostPort(host, strconv.Itoa(port))
 	conn, err := net.DialTimeout("udp", addr, 3*time.Second)
 	if err != nil {
 		return false

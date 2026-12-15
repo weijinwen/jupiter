@@ -4,7 +4,7 @@
 
 ## 概述
 
-Jupiter 提供了强大的命令行参数解析功能，支持多种参数类型，支持环境变量绑定，支持参数验证和钩子函数。
+Jupiter 提供了命令行参数解析功能，支持 String/Bool/Int/Uint/Float64 等参数类型，支持在解析后执行 Action 钩子函数；`StringFlag` 与 `BoolFlag` 支持通过 `EnvVar` 字段绑定环境变量（`IntFlag`/`UintFlag`/`Float64Flag` 无 `EnvVar` 字段）。框架未内置独立的参数校验框架，可在 Action 中自行校验。
 
 ## 基本使用
 
@@ -21,7 +21,7 @@ func main() {
     // 注册参数
     flag.Register(
         &flag.StringFlag{
-            Name:    "config",
+            Name:    "app-config",
             Usage:   "配置文件路径",
             EnvVar:  "APP_CONFIG",
             Default: "config.toml",
@@ -46,21 +46,34 @@ func main() {
     }
 
     // 获取参数值
-    config := flag.String("config")
+    config := flag.String("app-config")
     debug := flag.Bool("debug")
     port := flag.Int("port")
 }
 ```
 
-### 使用默认参数
+### 内置参数
 
-Jupiter 内置了一些常用的默认参数：
+导入相应包后，Jupiter 会自动注册以下常用参数：
+
+| 参数 | 类型 | 默认值 | 说明 | 注册位置 |
+| --- | --- | --- | --- | --- |
+| `--help` | bool | `false` | 打印帮助并退出 | `pkg/flag` |
+| `--version` | bool | `false` | 打印版本并退出 | `pkg/core/application` |
+| `--envPrefix` | string | `APP_` | 环境变量前缀 | `pkg/conf` |
+| `--config` | string | `""` | 配置文件路径（TOML/YAML/JSON 或 `http(s)://` 数据源） | `pkg/conf` |
+| `--config-tag` | string | `mapstructure` | 配置解码 tag 名 | `pkg/conf` |
+| `--config-namespace` | string | `jupiter` | 配置内建组件默认命名空间 | `pkg/conf` |
+| `--watch` | bool | `false` | 开启配置热更新（EnvVar: `JUPITER_CONFIG_WATCH`） | `pkg/conf` |
+| `--host` | string | `""` | 服务主机地址 | `pkg/server` |
+| `--cmd` | string | `""` | 要执行的 worker 命令名 | `pkg/worker` |
+| `--cmd-timeout` | string | `30m` | worker 命令执行超时 | `pkg/worker` |
 
 ```go
-// 内置参数
-flag.String("host")      // 服务主机地址
-flag.String("config")    // 配置文件路径
-flag.Bool("debug")       // 调试模式
+// 读取内置参数
+host := flag.String("host")
+config := flag.String("config")
+watch := flag.Bool("watch")
 ```
 
 ## 参数类型
@@ -133,6 +146,8 @@ flag.Bool("debug")       // 调试模式
 
 ## 获取参数值
 
+> 以下获取方式要求对应参数已通过 `flag.Register` 注册或为框架内置参数。
+
 ### 带错误返回的获取方式
 
 ```go
@@ -179,7 +194,7 @@ ratio := flag.Float64("ratio")
 
 ## 环境变量绑定
 
-Jupiter 支持将参数与环境变量绑定，优先级为：命令行参数 > 默认值 > 环境变量。
+当前实现中，`Lookup` 仅在参数当前值为空字符串时才回退读取 `EnvVar`。由于 `Apply` 时已写入 `Default`，**`Default` 非空的参数（包括默认 `false` 的 `BoolFlag`）会屏蔽环境变量**；实际生效条件为：默认值留空时环境变量可生效。优先级现状为：命令行参数 > 默认值 > 环境变量（仅当默认值为空时环境变量才参与）。该行为计划后续修复为标准的 命令行 > 环境变量 > 默认值。
 
 ### 使用方法
 
@@ -188,7 +203,7 @@ Jupiter 支持将参数与环境变量绑定，优先级为：命令行参数 > 
     Name:    "database-url",
     Usage:   "数据库连接地址",
     EnvVar:  "DATABASE_URL",  // 环境变量名
-    Default: "localhost:5432",
+    Default: "",              // 留空，环境变量才会生效
 }
 ```
 
@@ -198,10 +213,10 @@ Jupiter 支持将参数与环境变量绑定，优先级为：命令行参数 > 
 # 1. 命令行参数优先级最高
 ./app --database-url="remote-db:5432"
 
-# 2. 其次是默认值
+# 2. Default 非空时直接使用默认值，环境变量不生效
 # Default: "localhost:5432"
 
-# 3. 最后是环境变量
+# 3. Default 为空时回退环境变量
 export DATABASE_URL="env-db:5432"
 ./app
 ```
@@ -229,42 +244,15 @@ export DATABASE_URL="env-db:5432"
     Default: "info",
     Action: func(name string, fs *flag.FlagSet) {
         // 参数解析完成后执行
-        level := fs.String("log-level")
-        xlog.SetLevel(level)
+        level := fs.String(name)
+        log.Printf("日志级别: %s", level)
     },
 }
 ```
 
 ## 自定义 FlagSet
 
-### 创建自定义 FlagSet
-
-```go
-import (
-    "github.com/weijinwen/jupiter/pkg/flag"
-)
-
-// 创建自定义 FlagSet
-fs := &flag.FlagSet{}
-
-// 注册参数
-fs.Register(
-    &flag.StringFlag{
-        Name:    "name",
-        Usage:   "名称",
-        Default: "default",
-    },
-)
-
-// 解析参数
-err := fs.Parse()
-if err != nil {
-    panic(err)
-}
-
-// 获取参数值
-name := fs.String("name")
-```
+`pkg/flag.FlagSet` 的 `flags`、`actions`、`environs` 字段未导出，内嵌的 `*flag.FlagSet` 也未在包外初始化，因此当前**不支持在包外自行构造 `FlagSet`**，请统一使用包级 API（`flag.Register`、`flag.Parse`、`flag.String` 等）操作全局 `FlagSet`。
 
 ## 在 Application 中使用
 
@@ -274,12 +262,14 @@ Jupiter Application 自动集成命令行参数解析：
 package main
 
 import (
+    "log"
+
     "github.com/weijinwen/jupiter/pkg/core/application"
     "github.com/weijinwen/jupiter/pkg/flag"
 )
 
 func main() {
-    // 注册自定义参数
+    // 注册自定义参数（需在 Parse 前注册）
     flag.Register(
         &flag.StringFlag{
             Name:    "app-name",
@@ -288,21 +278,23 @@ func main() {
         },
     )
 
-    // 创建应用（自动解析参数）
+    // 创建应用（initialize 内会调用 flag.Parse 自动解析参数）
     app := application.DefaultApp()
 
     // 运行应用
-    app.Run()
+    if err := app.Run(); err != nil {
+        log.Fatal(err)
+    }
 }
 ```
 
 ### 禁用参数解析
 
+`WithDisable(DisableParserFlag)` 会在 `parseFlags` 中跳过 `flag.Parse()`。注意 `DefaultApp()`/`New()` 在 `initialize()` 内已执行解析，因此在创建应用后再设置无法阻止首次解析，主要用于手动 `Startup` 或测试场景：
+
 ```go
 app := application.DefaultApp()
-
-// 禁用参数解析
-app.disableMap[application.DisableParserFlag] = true
+app.WithOptions(application.WithDisable(application.DisableParserFlag))
 ```
 
 ## 最佳实践
