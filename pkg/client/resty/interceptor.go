@@ -16,7 +16,6 @@ package resty
 
 import (
 	"errors"
-	"net/http"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -29,15 +28,6 @@ var errSlowCommand = errors.New("http resty slow command")
 // registerHooks 挂载指标采集、访问日志与慢日志相关的回调。
 func (config *Config) registerHooks(client *resty.Client) {
 	client.OnError(config.onError)
-
-	client.OnBeforeRequest(func(c *resty.Client, r *resty.Request) error {
-		return nil
-	})
-
-	client.SetPreRequestHook(func(c *resty.Client, r *http.Request) error {
-		return nil
-	})
-
 	client.OnAfterResponse(config.onAfterResponse)
 }
 

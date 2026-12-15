@@ -31,7 +31,25 @@ func newSession(config *Config) *mongo.Client {
 		config.logger.Panic("dial mongo", xlog.FieldAddr(config.DSN), xlog.Any("error", err))
 	}
 
-	_instances.Store(config.Name, client)
+	// mongo.Connect 不会真正建立连接，这里主动 Ping 一次尽早暴露配置或网络错误
+	pingCtx, cancel := context.WithTimeout(context.Background(), config.SocketTimeout)
+	err = client.Ping(pingCtx, nil)
+	cancel()
+	if err != nil {
+		disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		_ = client.Disconnect(disconnectCtx)
+		disconnectCancel()
+		config.logger.Panic("ping mongo", xlog.FieldAddr(config.DSN), xlog.Any("error", err))
+	}
+
+	// 同名实例重建时断开旧连接，避免泄漏
+	if old, loaded := _instances.Swap(config.Name, client); loaded {
+		if oldClient, ok := old.(*mongo.Client); ok && oldClient != nil && oldClient != client {
+			disconnectCtx, disconnectCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			_ = oldClient.Disconnect(disconnectCtx)
+			disconnectCancel()
+		}
+	}
 	return client
 }
 

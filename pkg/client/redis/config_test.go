@@ -1,13 +1,17 @@
 package redis
 
 import (
+	"strings"
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/spf13/cast"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	"go.uber.org/zap"
 
+	cfg "github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
 )
 
@@ -48,6 +52,13 @@ func TestRawConfig(t *testing.T) {
 }
 
 func TestNewRedis(t *testing.T) {
+	requireRedis(t)
+	require.NoError(t, cfg.LoadFromReader(strings.NewReader(`
+	[jupiter.redis.default]
+	addr = ["localhost:6379"]
+	`), toml.Unmarshal))
+	defer cfg.Reset()
+
 	// 测试创建Redis客户端
 	client := NewRedis("default")
 

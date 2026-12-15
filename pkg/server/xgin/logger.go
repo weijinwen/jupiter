@@ -90,18 +90,28 @@ func (l *ginLogger) panic(c *gin.Context, beg time.Time, rec any) {
 		}
 	}
 
-	err := rec.(error)
-	fields := l.baseFields(beg)
-	fields = append(fields, zap.ByteString("stack", stack(3)))
-	fields = append(fields, zap.String("err", err.Error()))
-	l.logger.Error("access", fields...)
-
+	err, ok := rec.(error)
+	if !ok {
+		err = fmt.Errorf("%v", rec)
+	}
 	if brokenPipe {
 		c.Error(err) // nolint: errcheck
 		c.Abort()
-		return
+	} else {
+		c.AbortWithStatus(http.StatusInternalServerError)
 	}
-	c.AbortWithStatus(http.StatusInternalServerError)
+
+	fields := l.baseFields(beg)
+	fields = append(fields,
+		zap.String("method", c.Request.Method),
+		zap.Int("code", c.Writer.Status()),
+		zap.String("host", c.Request.Host),
+		zap.String("path", c.Request.URL.Path),
+		zap.String("ip", c.ClientIP()),
+		zap.ByteString("stack", stack(3)),
+		zap.String("err", err.Error()),
+	)
+	l.logger.Error("access", fields...)
 }
 
 func (l *ginLogger) accessFields(c *gin.Context, beg time.Time) []xlog.Field {

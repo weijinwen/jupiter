@@ -8,6 +8,7 @@ import (
 )
 
 func TestConfig_Singleton(t *testing.T) {
+	requireRedis(t)
 	// 创建配置
 	config := &Config{
 		name: "test",
@@ -26,6 +27,7 @@ func TestConfig_Singleton(t *testing.T) {
 }
 
 func TestConfig_MustSingleton(t *testing.T) {
+	requireRedis(t)
 	// 创建配置
 	config := &Config{
 		name: "test",
@@ -38,6 +40,7 @@ func TestConfig_MustSingleton(t *testing.T) {
 }
 
 func TestConfig_MustBuild(t *testing.T) {
+	requireRedis(t)
 	// 创建配置
 	config := &Config{
 		name: "test",

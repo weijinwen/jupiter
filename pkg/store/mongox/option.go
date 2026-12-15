@@ -1,6 +1,7 @@
 package mongox
 
 import (
+	"errors"
 	"time"
 
 	"github.com/spf13/cast"
@@ -38,7 +39,9 @@ func RawConfig(key string) *Config {
 	var config = DefaultConfig()
 	config.Name = key
 	if err := conf.UnmarshalKey(key, &config, conf.TagName("toml")); err != nil {
-		panic(err)
+		if !errors.Is(err, conf.ErrInvalidKey) {
+			panic(err)
+		}
 	}
 	return config
 }

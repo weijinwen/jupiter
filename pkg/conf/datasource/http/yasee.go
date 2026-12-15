@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net/url"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -36,7 +37,11 @@ type yaseeDataSource struct {
 	client       *resty.Client
 	addr         string
 	changed      chan struct{}
+	done         chan struct{}
 	data         string
+	mu           sync.RWMutex
+	closed       bool
+	closeOnce    sync.Once
 }
 
 // default client resp struct
@@ -57,10 +62,11 @@ func NewDataSource(addr string, enableWatch bool) *yaseeDataSource {
 	yasee := &yaseeDataSource{
 		client:      resty.New(),
 		addr:        addr,
-		changed:     make(chan struct{}),
 		enableWatch: enableWatch,
 	}
 	if enableWatch {
+		yasee.changed = make(chan struct{}, 1)
+		yasee.done = make(chan struct{})
 		xgo.Go(yasee.watch)
 	}
 	return yasee
@@ -69,17 +75,26 @@ func NewDataSource(addr string, enableWatch bool) *yaseeDataSource {
 // ReadConfig ...
 func (y *yaseeDataSource) ReadConfig() ([]byte, error) {
 	// 检查watch 如果watch为真，走长轮询逻辑
-	switch y.enableWatch {
-	case true:
-		if y.data == "" {
-			content, err := y.getConfigInner(y.addr, y.enableWatch)
-			return []byte(content), err
+	if y.enableWatch {
+		y.mu.RLock()
+		data := y.data
+		y.mu.RUnlock()
+		if data != "" {
+			return []byte(data), nil
 		}
-		return []byte(y.data), nil
-	default:
-		content, err := y.getConfigInner(y.addr, y.enableWatch)
-		return []byte(content), err
 	}
+	content, err := y.getConfigInner(y.addr, y.enableWatch)
+	if err != nil {
+		return nil, err
+	}
+	if y.enableWatch {
+		y.mu.Lock()
+		if y.data == "" {
+			y.data = content
+		}
+		y.mu.Unlock()
+	}
+	return []byte(content), nil
 }
 
 // IsConfigChanged ...
@@ -89,34 +104,66 @@ func (y *yaseeDataSource) IsConfigChanged() <-chan struct{} {
 
 // Close ...
 func (y *yaseeDataSource) Close() error {
-	close(y.changed)
+	y.closeOnce.Do(func() {
+		y.mu.Lock()
+		y.closed = true
+		if y.done != nil {
+			close(y.done)
+		}
+		if y.changed != nil {
+			close(y.changed)
+		}
+		y.mu.Unlock()
+	})
 	return nil
+}
+
+func (y *yaseeDataSource) sleep(d time.Duration) bool {
+	select {
+	case <-y.done:
+		return false
+	case <-time.After(d):
+		return true
+	}
 }
 
 func (y *yaseeDataSource) watch() {
 	for {
+		select {
+		case <-y.done:
+			return
+		default:
+		}
 		resp, err := y.client.R().SetQueryParam("watch", strconv.FormatBool(y.enableWatch)).Get(y.addr)
 		// client get err
 		if err != nil {
 			xlog.Jupiter().Error("yaseeDataSource", xlog.String("listenConfig curl err", err.Error()))
-			time.Sleep(time.Second * 1)
+			if !y.sleep(time.Second * 1) {
+				return
+			}
 			continue
 		}
 		if resp.StatusCode() != 200 {
 			xlog.Jupiter().Error("yaseeDataSource", xlog.String("listenConfig status err", resp.Status()))
-			time.Sleep(time.Second * 1)
+			if !y.sleep(time.Second * 1) {
+				return
+			}
 			continue
 		}
 		var yaseeRes yaseeRes
 		if err := json.Unmarshal(resp.Body(), &yaseeRes); err != nil {
 			y.updateConfig(string(resp.Body()), 0)
-			time.Sleep(time.Second * 1)
+			if !y.sleep(time.Second * 1) {
+				return
+			}
 			continue
 		}
 		// default code != 200 means not change
 		if yaseeRes.Code != 200 {
 			xlog.Jupiter().Info("yaseeDataSource", xlog.Int64("code", int64(yaseeRes.Code)))
-			time.Sleep(time.Second * 1)
+			if !y.sleep(time.Second * 1) {
+				return
+			}
 			continue
 		}
 		y.updateConfig(yaseeRes.Data.Content, yaseeRes.Data.LastRevision)
@@ -124,13 +171,20 @@ func (y *yaseeDataSource) watch() {
 }
 
 func (y *yaseeDataSource) updateConfig(data string, version int64) {
-	select {
-	case y.changed <- struct{}{}:
-		// record the config change data
-		y.data = data
-		y.lastRevision = version
-		xlog.Jupiter().Info("yaseeDataSource", xlog.String("change", data))
-	default:
+	y.mu.Lock()
+	defer y.mu.Unlock()
+	if y.closed {
+		return
+	}
+	// record the config change data
+	y.data = data
+	y.lastRevision = version
+	xlog.Jupiter().Info("yaseeDataSource", xlog.String("change", data))
+	if y.changed != nil {
+		select {
+		case y.changed <- struct{}{}:
+		default:
+		}
 	}
 }
 
@@ -150,11 +204,11 @@ func (y *yaseeDataSource) getConfigInner(addr string, enableWatch bool) (string,
 
 	content, err := y.getConfig(addr, enableWatch)
 	if err != nil {
-		_, err = ReadConfigFromFile(commonKey, "configCacheDir")
-		if err != nil {
+		cached, readErr := ReadConfigFromFile(commonKey, "configCacheDir")
+		if readErr != nil {
 			return "", errors.New("read config from both server and cache fail")
 		}
-		return "", err
+		return cached, nil
 	}
 	WriteConfigToFile(commonKey, "configCacheDir", content)
 	return content, nil

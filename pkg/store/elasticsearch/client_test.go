@@ -346,6 +346,32 @@ func TestIndex_DeleteByQuery(t *testing.T) {
 	defer res.Body.Close()
 }
 
+func TestIndex_ErrorResponseReturnsNilResponse(t *testing.T) {
+	client, closeFn := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(`{"error":{"type":"illegal_argument_exception","reason":"bad request"}}`))
+	})
+	defer closeFn()
+
+	index := client.Index("articles")
+
+	res, err := index.AddDocument("1", map[string]any{"title": "x"})
+	require.Error(t, err)
+	assert.Nil(t, res)
+
+	res, err = index.UpdateDocument("1", map[string]any{"title": "y"})
+	require.Error(t, err)
+	assert.Nil(t, res)
+
+	res, err = index.DeleteDocument("1")
+	require.Error(t, err)
+	assert.Nil(t, res)
+
+	res, err = index.DeleteByQuery(Query{"query": map[string]any{"match_all": map[string]any{}}})
+	require.Error(t, err)
+	assert.Nil(t, res)
+}
+
 func TestBulkResult_FailedCount(t *testing.T) {
 	result := &BulkResult{
 		Errors: true,

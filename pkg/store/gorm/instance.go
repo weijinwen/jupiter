@@ -36,21 +36,21 @@ func dial(name string, config *Config) *gorm.DB {
 
 	var db *gorm.DB
 	err = xretry.Do(config.Retry, config.RetryWaitTime, func() error {
-		db, err = open(config)
-		if err != nil {
+		opened, openErr := open(config)
+		if openErr != nil {
 			if config.EnableMetric {
-				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".dial", dsn.Addr, err.Error()).Inc()
+				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".dial", dsn.Addr, openErr.Error()).Inc()
 			}
-			return errors.New("dial nil" + err.Error())
+			return errors.New("dial nil: " + openErr.Error())
 		}
 
-		if db == nil {
+		if opened == nil {
 			if config.EnableMetric {
 				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".dial", dsn.Addr, "nil db").Inc()
 			}
-			return errors.New("db nil" + err.Error())
+			return errors.New("db is nil")
 		}
-		sql, err := db.DB()
+		sql, err := opened.DB()
 		if err != nil {
 			if config.EnableMetric {
 				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".ping", dsn.Addr, err.Error()).Inc()
@@ -59,20 +59,23 @@ func dial(name string, config *Config) *gorm.DB {
 		}
 
 		if err := sql.Ping(); err != nil {
+			// 探测失败后关闭本次打开的连接，避免重试过程泄漏连接池
+			_ = sql.Close()
 			if config.EnableMetric {
 				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".ping", dsn.Addr, err.Error()).Inc()
 			}
 			return errors.New("ping " + err.Error())
 		}
 
+		db = opened
 		return nil
 	})
 	if err != nil {
 		if config.OnDialError == "panic" {
 			xlog.Jupiter().Panic("dial database", xlog.FieldErr(err), xlog.FieldAddr(dsn.Addr), xlog.FieldName(name))
-		} else {
-			xlog.Jupiter().Panic("dial database", xlog.FieldAddr(dsn.Addr), xlog.FieldErr(err), xlog.FieldName(name))
 		}
+		xlog.Jupiter().Error("dial database", xlog.FieldAddr(dsn.Addr), xlog.FieldErr(err), xlog.FieldName(name))
+		return nil
 	}
 
 	return db

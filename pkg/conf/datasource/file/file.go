@@ -18,6 +18,7 @@ import (
 	"io/ioutil"
 	"log"
 	"path/filepath"
+	"sync"
 
 	"github.com/fsnotify/fsnotify"
 	"github.com/weijinwen/jupiter/pkg/util/xfile"
@@ -31,6 +32,11 @@ type fileDataSource struct {
 	dir         string
 	enableWatch bool
 	changed     chan struct{}
+	done        chan struct{}
+	ready       chan struct{}
+	mu          sync.Mutex
+	closed      bool
+	closeOnce   sync.Once
 }
 
 // NewDataSource returns new fileDataSource.
@@ -44,7 +50,10 @@ func NewDataSource(path string, watch bool) *fileDataSource {
 	ds := &fileDataSource{path: absolutePath, dir: dir, enableWatch: watch}
 	if watch {
 		ds.changed = make(chan struct{}, 1)
+		ds.done = make(chan struct{})
+		ds.ready = make(chan struct{})
 		xgo.Go(ds.watch)
+		<-ds.ready
 	}
 	return ds
 }
@@ -56,7 +65,17 @@ func (fp *fileDataSource) ReadConfig() (content []byte, err error) {
 
 // Close ...
 func (fp *fileDataSource) Close() error {
-	close(fp.changed)
+	fp.closeOnce.Do(func() {
+		fp.mu.Lock()
+		fp.closed = true
+		if fp.done != nil {
+			close(fp.done)
+		}
+		if fp.changed != nil {
+			close(fp.changed)
+		}
+		fp.mu.Unlock()
+	})
 	return nil
 }
 
@@ -73,37 +92,43 @@ func (fp *fileDataSource) watch() {
 	}
 
 	defer w.Close()
-	done := make(chan bool)
-	go func() {
-		for {
-			select {
-			case event := <-w.Events:
-				xlog.Jupiter().Debug("read watch event",
-					xlog.FieldMod("file datasource"),
-					xlog.String("event", filepath.Clean(event.Name)),
-					xlog.String("path", filepath.Clean(fp.path)),
-				)
-				// we only care about the config file with the following cases:
-				// 1 - if the config file was modified or created
-				// 2 - if the real path to the config file changed
-				const writeOrCreateMask = fsnotify.Write | fsnotify.Create
-				if event.Op&writeOrCreateMask != 0 && filepath.Clean(event.Name) == filepath.Clean(fp.path) {
-					log.Println("modified file: ", event.Name)
+	if err = w.Add(fp.dir); err != nil {
+		log.Fatal(err)
+	}
+	close(fp.ready)
+	for {
+		select {
+		case <-fp.done:
+			return
+		case event, ok := <-w.Events:
+			if !ok {
+				return
+			}
+			xlog.Jupiter().Debug("read watch event",
+				xlog.FieldMod("file datasource"),
+				xlog.String("event", filepath.Clean(event.Name)),
+				xlog.String("path", filepath.Clean(fp.path)),
+			)
+			// we only care about the config file with the following cases:
+			// 1 - if the config file was modified or created
+			// 2 - if the config file was renamed/removed (atomic replace)
+			const changedMask = fsnotify.Write | fsnotify.Create | fsnotify.Rename | fsnotify.Remove
+			if event.Op&changedMask != 0 && filepath.Clean(event.Name) == filepath.Clean(fp.path) {
+				log.Println("modified file: ", event.Name)
+				fp.mu.Lock()
+				if !fp.closed {
 					select {
 					case fp.changed <- struct{}{}:
 					default:
 					}
 				}
-			case err := <-w.Errors:
-				// log.Println("error: ", err)
-				xlog.Jupiter().Error("read watch error", xlog.FieldMod("file datasource"), xlog.Any("err", err))
+				fp.mu.Unlock()
 			}
+		case err, ok := <-w.Errors:
+			if !ok {
+				return
+			}
+			xlog.Jupiter().Error("read watch error", xlog.FieldMod("file datasource"), xlog.Any("err", err))
 		}
-	}()
-
-	err = w.Add(fp.dir)
-	if err != nil {
-		log.Fatal(err)
 	}
-	<-done
 }

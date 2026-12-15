@@ -46,8 +46,9 @@ const (
 )
 
 // detectDSNType 根据 DSN 判断数据库类型。
-//   - postgres:// / postgresql:// 前缀 => PostgreSQL
+//   - postgres:// / postgresql:// 前缀，或 PostgreSQL 关键字形式（host=... dbname=...）=> PostgreSQL
 //   - sqlite:// 前缀、file: 前缀、:memory: 或 *.db / *.sqlite / *.sqlite3 / *.db3 结尾 => SQLite
+//   - 明确带 MySQL 网络地址特征（@tcp(、@unix( 等）时优先判为 MySQL，避免库名以 .db 结尾被误判
 //   - 其余 => MySQL
 func detectDSNType(dsn string) DSNType {
 	lower := strings.ToLower(dsn)
@@ -57,13 +58,50 @@ func detectDSNType(dsn string) DSNType {
 	case strings.HasPrefix(lower, "sqlite://"), strings.HasPrefix(lower, "sqlite3://"),
 		strings.HasPrefix(lower, "file:"),
 		lower == ":memory:",
-		strings.HasPrefix(lower, ":memory:?"),
-		strings.HasSuffix(lower, ".db"), strings.HasSuffix(lower, ".db3"),
+		strings.HasPrefix(lower, ":memory:?"):
+		return DSNTypeSQLite
+	}
+	if isMySQLDSN(lower) {
+		return DSNTypeMySQL
+	}
+	if isPostgresKeywordDSN(lower) {
+		return DSNTypePostgres
+	}
+	switch {
+	case strings.HasSuffix(lower, ".db"), strings.HasSuffix(lower, ".db3"),
 		strings.HasSuffix(lower, ".sqlite"), strings.HasSuffix(lower, ".sqlite3"):
 		return DSNTypeSQLite
 	default:
 		return DSNTypeMySQL
 	}
+}
+
+// isMySQLDSN 判断是否为 MySQL 网络 DSN（tcp/unix 或带认证信息的连接串）。
+func isMySQLDSN(lower string) bool {
+	if strings.Contains(lower, "@tcp(") || strings.Contains(lower, "@unix(") ||
+		strings.HasPrefix(lower, "tcp(") || strings.HasPrefix(lower, "unix(") {
+		return true
+	}
+	// 无协议前缀的 MySQL 形式：user:pass@/dbname（@ 后紧跟 /）
+	if idx := strings.Index(lower, "@"); idx >= 0 {
+		return strings.HasPrefix(lower[idx+1:], "/")
+	}
+	return false
+}
+
+// isPostgresKeywordDSN 判断是否为 libpq 关键字形式 DSN，例如 host=localhost user=gorm dbname=gorm。
+func isPostgresKeywordDSN(lower string) bool {
+	for _, field := range strings.Fields(lower) {
+		key, _, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		switch key {
+		case "host", "user", "password", "dbname", "port", "sslmode", "connect_timeout", "application_name":
+			return true
+		}
+	}
+	return false
 }
 
 // parseDSN parses the DSN string to a NodeConfig.
@@ -170,71 +208,54 @@ func parseDSNParams(cfg *DSN, params string) (err error) {
 
 // parsePostgresDSN parses the PostgreSQL DSN string to a NodeConfig.
 func parsePostgresDSN(dsn string) (cfg *DSN, err error) {
-	// New config with some default values
 	cfg = new(DSN)
 	cfg.Params = make(map[string]string)
-	
-	// 移除 postgres:// 或 postgresql:// 前缀
-	var prefix string
-	if strings.HasPrefix(dsn, "postgres://") {
-		prefix = "postgres://"
-	} else {
-		prefix = "postgresql://"
-	}
-	
-	dsn = strings.TrimPrefix(dsn, prefix)
-	
-	// 分离认证信息和地址/数据库名
-	parts := strings.SplitN(dsn, "@", 2)
-	if len(parts) == 2 {
-		// 有认证信息
-		authPart := parts[0]
-		addrDbPart := parts[1]
-		
-		// 解析用户名和密码
-		authParts := strings.SplitN(authPart, ":", 2)
-		cfg.User = authParts[0]
-		if len(authParts) == 2 {
-			cfg.Password = authParts[1]
-		}
-		
-		// 解析地址和数据库名
-		addrDbParts := strings.SplitN(addrDbPart, "/", 2)
-		if len(addrDbParts) >= 1 {
-			cfg.Addr = addrDbParts[0]
-		}
-		if len(addrDbParts) == 2 {
-			// 分离数据库名和参数
-			dbParams := strings.SplitN(addrDbParts[1], "?", 2)
-			cfg.DBName = dbParams[0]
-			if len(dbParams) == 2 {
-				if err = parseDSNParams(cfg, dbParams[1]); err != nil {
-					return
-				}
-			}
-		}
-	} else {
-		// 没有认证信息，直接解析地址和数据库名
-		addrDbParts := strings.SplitN(dsn, "/", 2)
-		if len(addrDbParts) >= 1 {
-			cfg.Addr = addrDbParts[0]
-		}
-		if len(addrDbParts) == 2 {
-			// 分离数据库名和参数
-			dbParams := strings.SplitN(addrDbParts[1], "?", 2)
-			cfg.DBName = dbParams[0]
-			if len(dbParams) == 2 {
-				if err = parseDSNParams(cfg, dbParams[1]); err != nil {
-					return
-				}
-			}
-		}
-	}
-	
-	// PostgreSQL 默认使用 tcp 网络
 	cfg.Net = "tcp"
-	
-	return
+
+	lower := strings.ToLower(dsn)
+	if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+		u, parseErr := url.Parse(dsn)
+		if parseErr != nil {
+			return nil, parseErr
+		}
+		if u.User != nil {
+			cfg.User = u.User.Username()
+			if pass, ok := u.User.Password(); ok {
+				cfg.Password = pass
+			}
+		}
+		cfg.Addr = u.Host
+		cfg.DBName = strings.TrimPrefix(u.Path, "/")
+		for k, values := range u.Query() {
+			if len(values) > 0 {
+				cfg.Params[k] = values[0]
+			}
+		}
+		return cfg, nil
+	}
+
+	// 关键字形式：host=localhost user=gorm password=... dbname=gorm port=5432 sslmode=disable
+	for _, field := range strings.Fields(dsn) {
+		key, value, ok := strings.Cut(field, "=")
+		if !ok {
+			continue
+		}
+		key = strings.ToLower(key)
+		value = strings.Trim(value, "'\"")
+		switch key {
+		case "host":
+			cfg.Addr = value
+		case "user":
+			cfg.User = value
+		case "password":
+			cfg.Password = value
+		case "dbname":
+			cfg.DBName = value
+		default:
+			cfg.Params[key] = value
+		}
+	}
+	return cfg, nil
 }
 
 // parseSQLiteDSN parses the SQLite DSN string to a NodeConfig.

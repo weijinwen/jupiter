@@ -48,7 +48,7 @@ func LoadFromReader(r io.Reader, unmarshaller Unmarshaller) error {
 
 // Apply ...
 func Apply(conf map[string]any) error {
-	return defaultConfiguration.apply(conf)
+	return defaultConfiguration.apply(conf, false)
 }
 
 // Reset resets all to default settings.
@@ -56,9 +56,19 @@ func Reset() {
 	defaultConfiguration = New()
 }
 
+// IsLoaded reports whether default configuration has been loaded.
+func IsLoaded() bool {
+	return defaultConfiguration.IsLoaded()
+}
+
+// EnsureLoaded triggers OnLoaded callbacks when no config was loaded.
+func EnsureLoaded() {
+	defaultConfiguration.EnsureLoaded()
+}
+
 // Traverse ...
 func Traverse(sep string) map[string]any {
-	return defaultConfiguration.traverse(sep)
+	return defaultConfiguration.Traverse(sep)
 }
 
 // Debug ...

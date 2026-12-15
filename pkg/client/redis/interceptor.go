@@ -37,10 +37,11 @@ func (i *interceptor) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
 			return err
 		}
 		err = next(ctx, cmd)
+		afterErr := i.afterProcess(ctx, cmd)
 		if err != nil {
 			return err
 		}
-		return i.afterProcess(ctx, cmd)
+		return afterErr
 	}
 }
 
@@ -51,11 +52,21 @@ func (i *interceptor) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.
 			return err
 		}
 		err = next(ctx, cmds)
+		afterErr := i.afterProcessPipeline(ctx, cmds)
 		if err != nil {
 			return err
 		}
-		return i.afterProcessPipeline(ctx, cmds)
+		return afterErr
 	}
+}
+
+// elapsed 计算命令耗时，未经过 fixedInterceptor 设置起始时间时返回 0，避免类型断言 panic。
+func elapsed(ctx context.Context) time.Duration {
+	beg, ok := ctx.Value(ctxBegKey).(time.Time)
+	if !ok {
+		return 0
+	}
+	return time.Since(beg)
 }
 
 func newInterceptor(compName string, config *Config, logger *xlog.Logger) *interceptor {
@@ -102,7 +113,7 @@ func fixedInterceptor(compName string, addr string, config *Config, logger *xlog
 		setBeforeProcessPipeline(func(ctx context.Context, cmds []redis.Cmder) (context.Context, error) {
 			return context.WithValue(ctx, ctxBegKey, time.Now()), nil
 		}).setAfterProcess(func(ctx context.Context, cmd redis.Cmder) error {
-		cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+		cost := elapsed(ctx)
 
 		if config.SlowLogThreshold > time.Duration(0) && cost > config.SlowLogThreshold {
 			logger.Error("slow",
@@ -113,7 +124,7 @@ func fixedInterceptor(compName string, addr string, config *Config, logger *xlog
 		}
 		return nil
 	}).setAfterProcessPipeline(func(ctx context.Context, cmds []redis.Cmder) error {
-		cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+		cost := elapsed(ctx)
 
 		if config.SlowLogThreshold > time.Duration(0) && cost > config.SlowLogThreshold {
 			logger.Error("slow",
@@ -131,7 +142,7 @@ func debugInterceptor(compName string, addr string, config *Config, logger *xlog
 
 	return newInterceptor(compName, config, logger).
 		setAfterProcess(func(ctx context.Context, cmd redis.Cmder) error {
-			cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+			cost := elapsed(ctx)
 			err := cmd.Err()
 			fmt.Println(xstring.CallerName(6))
 			fmt.Printf("[redis ] %s (%s) :\n", addr, cost) // nolint
@@ -143,7 +154,7 @@ func debugInterceptor(compName string, addr string, config *Config, logger *xlog
 			return nil
 		}).
 		setAfterProcessPipeline(func(ctx context.Context, cmds []redis.Cmder) error {
-			cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+			cost := elapsed(ctx)
 			fmt.Println(xstring.CallerName(8))
 			fmt.Printf("[redis pipeline] %s (%s) :\n", addr, cost) // nolint
 			for _, cmd := range cmds {
@@ -162,20 +173,22 @@ func metricInterceptor(compName string, addr string, config *Config, logger *xlo
 
 	return newInterceptor(compName, config, logger).
 		setAfterProcess(func(ctx context.Context, cmd redis.Cmder) error {
-			cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+			cost := elapsed(ctx)
 			err := cmd.Err()
 			name := strings.ToUpper(cmd.Name())
 			prome.LibHandleHistogram.WithLabelValues(prome.TypeRedis, name, addr).Observe(cost.Seconds())
 			if err != nil {
 				if errors.Is(err, redis.Nil) {
 					prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "Empty")
+				} else {
+					prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "Error")
 				}
-				prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "Error")
+			} else {
+				prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "OK")
 			}
-			prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "OK")
 			return nil
 		}).setAfterProcessPipeline(func(ctx context.Context, cmds []redis.Cmder) error {
-		cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+		cost := elapsed(ctx)
 		names := strings.ToUpper(getCmdsName(cmds))
 		prome.LibHandleHistogram.WithLabelValues(prome.TypeRedis, names, addr).Observe(cost.Seconds())
 		for _, cmd := range cmds {
@@ -183,10 +196,12 @@ func metricInterceptor(compName string, addr string, config *Config, logger *xlo
 			if cmd.Err() != nil {
 				if errors.Is(cmd.Err(), redis.Nil) {
 					prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "Empty")
+				} else {
+					prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "Error")
 				}
-				prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "Error")
+			} else {
+				prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "OK")
 			}
-			prome.LibHandleCounter.Inc(prome.TypeRedis, name, addr, "OK")
 		}
 		return nil
 	})
@@ -196,7 +211,7 @@ func accessInterceptor(compName string, addr string, config *Config, logger *xlo
 		setAfterProcess(func(ctx context.Context, cmd redis.Cmder) error {
 			var fields = make([]xlog.Field, 0, 15)
 			var err = cmd.Err()
-			cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+			cost := elapsed(ctx)
 			fields = append(fields, xlog.FieldKey(compName),
 				xlog.FieldMethod(cmd.Name()),
 				xlog.FieldAddr(addr),
@@ -219,7 +234,7 @@ func accessInterceptor(compName string, addr string, config *Config, logger *xlo
 			return nil
 		},
 		).setAfterProcessPipeline(func(ctx context.Context, cmds []redis.Cmder) error {
-		cost := time.Since(ctx.Value(ctxBegKey).(time.Time))
+		cost := elapsed(ctx)
 
 		for _, cmd := range cmds {
 			var fields = make([]xlog.Field, 0, 15)

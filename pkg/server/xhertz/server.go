@@ -16,7 +16,9 @@ package xhertz
 
 import (
 	"context"
+	"errors"
 	"net"
+	"sync"
 
 	hzapp "github.com/cloudwego/hertz/pkg/app"
 	hzserver "github.com/cloudwego/hertz/pkg/app/server"
@@ -34,6 +36,12 @@ type Server struct {
 	*hzserver.Hertz
 	config   *Config
 	listener net.Listener
+
+	mu       sync.Mutex
+	started  bool
+	stopped  bool
+	stopOnce sync.Once
+	stopErr  error
 }
 
 func newServer(config *Config) *Server {
@@ -77,6 +85,19 @@ func (s *Server) Upgrade(ws *WebSocket) {
 
 // Serve implements server.Server interface.
 func (s *Server) Serve() error {
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return nil
+	}
+	s.started = true
+	s.mu.Unlock()
+	defer func() {
+		s.mu.Lock()
+		s.started = false
+		s.mu.Unlock()
+	}()
+
 	for _, route := range s.Hertz.Routes() {
 		s.config.logger.Info("add route", xlog.FieldMethod(route.Method), xlog.String("path", route.Path))
 	}
@@ -86,13 +107,48 @@ func (s *Server) Serve() error {
 // Stop implements server.Server interface
 // it will terminate hertz server immediately
 func (s *Server) Stop() error {
-	return s.Hertz.Close()
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stopped = true
+		started := s.started
+		s.mu.Unlock()
+		if !started {
+			// 尚未启动或已停止：直接关闭预创建的 listener（已关闭时忽略错误）
+			if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				s.stopErr = err
+			}
+			return
+		}
+		s.stopErr = s.Hertz.Close()
+	})
+	return s.stopErr
 }
 
 // GracefulStop implements server.Server interface
 // it will stop hertz server gracefully
 func (s *Server) GracefulStop(ctx context.Context) error {
-	return s.Hertz.Shutdown(ctx)
+	s.stopOnce.Do(func() {
+		s.mu.Lock()
+		s.stopped = true
+		started := s.started
+		s.mu.Unlock()
+		if !started {
+			if err := s.listener.Close(); err != nil && !errors.Is(err, net.ErrClosed) {
+				s.stopErr = err
+			}
+			return
+		}
+		err := s.Hertz.Shutdown(ctx)
+		// Serve 已标记启动但 Hertz 尚未进入 running 状态时 Shutdown 会返回该错误
+		if err != nil && err.Error() == "engine is not running" {
+			err = s.listener.Close()
+			if errors.Is(err, net.ErrClosed) {
+				err = nil
+			}
+		}
+		s.stopErr = err
+	})
+	return s.stopErr
 }
 
 // Info returns server info, used by governor and consumer balancer

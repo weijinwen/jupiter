@@ -168,7 +168,10 @@ func (i *Index) AddDocument(id string, document any) (*esapi.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return res, checkResponse(res)
+	if err := checkResponseAndCloseOnError(res); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // AddDocuments 批量添加文档，文档需实现 id 提取逻辑。
@@ -203,7 +206,10 @@ func (i *Index) UpdateDocument(id string, document any) (*esapi.Response, error)
 	if err != nil {
 		return nil, err
 	}
-	return res, checkResponse(res)
+	if err := checkResponseAndCloseOnError(res); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // GetDocument 按 id 获取单个文档，结果反序列化到 result
@@ -260,7 +266,10 @@ func (i *Index) DeleteDocument(id string) (*esapi.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	return res, checkResponse(res)
+	if err := checkResponseAndCloseOnError(res); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // DeleteByQuery 按查询条件批量删除文档
@@ -279,9 +288,10 @@ func (i *Index) DeleteByQuery(query Query) (*esapi.Response, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer res.Body.Close()
-
-	return res, checkResponse(res)
+	if err := checkResponseAndCloseOnError(res); err != nil {
+		return nil, err
+	}
+	return res, nil
 }
 
 // DeleteAllDocuments 删除索引中的全部文档（保留索引本身）
@@ -579,6 +589,18 @@ func responseError(res *esapi.Response) error {
 func checkResponse(res *esapi.Response) error {
 	if res.IsError() {
 		return responseError(res)
+	}
+	return nil
+}
+
+// checkResponseAndCloseOnError 检查错误响应并在失败时关闭 body，
+// 避免调用方未拿到响应对象时泄漏连接。
+func checkResponseAndCloseOnError(res *esapi.Response) error {
+	if err := checkResponse(res); err != nil {
+		if res != nil && res.Body != nil {
+			_ = res.Body.Close()
+		}
+		return err
 	}
 	return nil
 }

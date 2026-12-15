@@ -68,3 +68,24 @@ func Test_Server_OptionsApplied(t *testing.T) {
 	assert.Equal(t, 10*time.Second, opts.ExitWaitTimeout)
 	assert.Equal(t, "http", s.Info().Scheme)
 }
+
+func Test_Server_GracefulStopBeforeServe(t *testing.T) {
+	c := DefaultConfig()
+	c.Port = 0
+	s := c.MustBuild()
+
+	assert.NoError(t, s.GracefulStop(context.Background()))
+	// 已停止的 server 再次 Serve 应立即返回，不再阻塞
+	assert.NoError(t, s.Serve())
+	assert.NoError(t, s.Stop())
+}
+
+func Test_Server_StopBeforeServe(t *testing.T) {
+	c := DefaultConfig()
+	c.Port = 0
+	s := c.MustBuild()
+
+	assert.NoError(t, s.Stop())
+	assert.NoError(t, s.GracefulStop(context.Background()))
+	assert.NoError(t, s.Serve())
+}

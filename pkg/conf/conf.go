@@ -66,15 +66,23 @@ func New() *Configuration {
 
 // SetKeyDelim set keyDelim of a defaultConfiguration instance.
 func (c *Configuration) SetKeyDelim(delim string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.keyDelim = delim
 }
 
 // Sub returns new Configuration instance representing a sub tree of this instance.
 func (c *Configuration) Sub(key string) *Configuration {
-	return &Configuration{
-		keyDelim: c.keyDelim,
-		override: c.GetStringMap(key),
+	sub := New()
+	sub.mu.Lock()
+	defer sub.mu.Unlock()
+	sub.keyDelim = c.keyDelim
+	override := c.GetStringMap(key)
+	if override == nil {
+		override = make(map[string]any)
 	}
+	sub.override = override
+	return sub
 }
 
 // WriteConfig ...
@@ -85,27 +93,54 @@ func (c *Configuration) WriteConfig() error {
 
 // OnChange 注册change回调函数
 func (c *Configuration) OnChange(fn func(*Configuration)) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	c.onChanges = append(c.onChanges, fn)
 }
 
 func (c *Configuration) OnLoaded(fn func(*Configuration)) {
+	c.mu.Lock()
 	if c.loaded {
+		c.mu.Unlock()
 		fn(c)
 		return
 	}
-
 	c.onLoadeds = append(c.onLoadeds, fn)
+	c.mu.Unlock()
+}
+
+// IsLoaded reports whether config has been loaded (or ensured).
+func (c *Configuration) IsLoaded() bool {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	return c.loaded
+}
+
+// EnsureLoaded 在未加载配置的情况下触发 OnLoaded 回调，
+// 使仅依赖默认值或命令行参数的组件也能完成初始化。
+func (c *Configuration) EnsureLoaded() {
+	c.mu.Lock()
+	if c.loaded {
+		c.mu.Unlock()
+		return
+	}
+	c.loaded = true
+	callbacks := append([]func(*Configuration){}, c.onLoadeds...)
+	c.mu.Unlock()
+	for _, hook := range callbacks {
+		hook(c)
+	}
 }
 
 // LoadEnvironments reads os environments with prefix such as APP_
 // PREFIX_FIELD1_FIELD2 will be translated into prefix.field1.field2
 func (c *Configuration) LoadEnvironments(prefix string) {
 	for _, env := range os.Environ() {
-		if !strings.HasPrefix(env, prefix) {
+		key, val, ok := strings.Cut(env, "=")
+		if !ok || !strings.HasPrefix(key, prefix) {
 			continue
 		}
-		key := strings.ToLower(strings.ReplaceAll(env, "_", "."))
-		val := os.Getenv(env)
+		key = strings.ToLower(strings.ReplaceAll(key, "_", "."))
 		_ = c.Set(key, val)
 	}
 }
@@ -120,14 +155,24 @@ func (c *Configuration) LoadFromDataSource(ds DataSource, unmarshaller Unmarshal
 	if err := c.Load(content, unmarshaller); err != nil {
 		return err
 	}
-	if ds.IsConfigChanged() != nil {
+	changed := ds.IsConfigChanged()
+	if changed != nil {
 		go func() {
-			for range ds.IsConfigChanged() {
-				if content, err := ds.ReadConfig(); err == nil {
-					_ = c.reflush(content, unmarshaller)
-					for _, change := range c.onChanges {
-						change(c)
-					}
+			for range changed {
+				content, err := ds.ReadConfig()
+				if err != nil {
+					log.Printf("read config failed: %v", err)
+					continue
+				}
+				if err := c.reflush(content, unmarshaller); err != nil {
+					log.Printf("reload config failed: %v", err)
+					continue
+				}
+				c.mu.RLock()
+				changes := append([]func(*Configuration){}, c.onChanges...)
+				c.mu.RUnlock()
+				for _, change := range changes {
+					change(c)
 				}
 			}
 		}()
@@ -141,11 +186,7 @@ func (c *Configuration) reflush(content []byte, unmarshal Unmarshaller) error {
 	if err := unmarshal(content, &configuration); err != nil {
 		return err
 	}
-	if err := c.apply(configuration); err != nil {
-		return err
-	}
-
-	return nil
+	return c.apply(configuration, true)
 }
 
 // Load ...
@@ -155,8 +196,11 @@ func (c *Configuration) Load(content []byte, unmarshal Unmarshaller) error {
 	}
 
 	log.Print("load config successfully")
+	c.mu.Lock()
 	c.loaded = true
-	for _, loadHook := range c.onLoadeds {
+	callbacks := append([]func(*Configuration){}, c.onLoadeds...)
+	c.mu.Unlock()
+	for _, loadHook := range callbacks {
 		loadHook(c)
 	}
 	return nil
@@ -171,74 +215,67 @@ func (c *Configuration) LoadFromReader(reader io.Reader, unmarshaller Unmarshall
 	return c.Load(content, unmarshaller)
 }
 
-func (c *Configuration) apply(conf map[string]any) error {
+func (c *Configuration) apply(conf map[string]any, replace bool) error {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	var changes = make(map[string]any)
+	oldFlat := c.traverse(c.keyDelim)
+	if replace {
+		c.override = conf
+		c.keyMap.Clear()
+	} else {
+		xmap.MergeStringMap(c.override, conf)
+	}
+	newFlat := c.traverse(c.keyDelim)
 
-	xmap.MergeStringMap(c.override, conf)
-	for k, v := range c.traverse(c.keyDelim) {
-		orig, ok := c.keyMap.Load(k)
-		if ok && !reflect.DeepEqual(orig, v) {
-			changes[k] = v
-		}
+	detectChanges := len(oldFlat) > 0 || c.loaded
+	var changes = make(map[string]any)
+	for k, v := range newFlat {
 		c.keyMap.Store(k, v)
+		if detectChanges {
+			if old, ok := oldFlat[k]; !ok || !reflect.DeepEqual(old, v) {
+				changes[k] = v
+			}
+		}
+	}
+	if detectChanges {
+		for k := range oldFlat {
+			if _, ok := newFlat[k]; !ok {
+				changes[k] = nil
+			}
+		}
 	}
 
+	var handles []func(*Configuration)
 	if len(changes) > 0 {
-		c.notifyChanges(changes)
+		for watchPrefix, fns := range c.watchers {
+			for key := range changes {
+				// 前缀匹配即可
+				// todo 可能产生错误匹配
+				if strings.HasPrefix(key, watchPrefix) {
+					handles = append(handles, fns...)
+					break
+				}
+			}
+		}
+	}
+	c.mu.Unlock()
+
+	if len(handles) > 0 {
+		for _, handle := range handles {
+			go handle(c)
+		}
 	}
 
 	return nil
 }
 
-func (c *Configuration) notifyChanges(changes map[string]any) {
-	var changedWatchPrefixMap = map[string]struct{}{}
-
-	for watchPrefix := range c.watchers {
-		for key := range changes {
-			// 前缀匹配即可
-			// todo 可能产生错误匹配
-			if strings.HasPrefix(key, watchPrefix) {
-				changedWatchPrefixMap[watchPrefix] = struct{}{}
-			}
-		}
-	}
-
-	for changedWatchPrefix := range changedWatchPrefixMap {
-		for _, handle := range c.watchers[changedWatchPrefix] {
-			go handle(c)
-		}
-	}
-}
-
 // Set ...
 func (c *Configuration) Set(key string, val any) error {
 	paths := strings.Split(key, c.keyDelim)
-	lastKey := paths[len(paths)-1]
-	m := deepSearch(c.override, paths[:len(paths)-1])
-	m[lastKey] = val
-	return c.apply(m)
-	// c.keyMap.Store(key, val)
-}
-
-func deepSearch(m map[string]any, path []string) map[string]any {
-	for _, k := range path {
-		m2, ok := m[k]
-		if !ok {
-			m3 := make(map[string]any)
-			m[k] = m3
-			m = m3
-			continue
-		}
-		m3, ok := m2.(map[string]any)
-		if !ok {
-			m3 = make(map[string]any)
-			m[k] = m3
-		}
-		m = m3
+	patch := val
+	for i := len(paths) - 1; i >= 0; i-- {
+		patch = map[string]any{paths[i]: patch}
 	}
-	return m
+	return c.apply(patch.(map[string]any), false)
 }
 
 // Get returns the value associated with the key
@@ -383,9 +420,18 @@ func UnmarshalWithExpect(key string, expect any) any {
 
 // UnmarshalWithExpect unmarshal key, returns expect if failed
 func (c *Configuration) UnmarshalWithExpect(key string, expect any) any {
-	err := c.UnmarshalKey(key, expect)
-	if err != nil {
+	if expect == nil {
+		return nil
+	}
+	rv := reflect.ValueOf(expect)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		_ = c.UnmarshalKey(key, expect)
 		return expect
+	}
+	tmp := reflect.New(rv.Elem().Type())
+	tmp.Elem().Set(rv.Elem())
+	if err := c.UnmarshalKey(key, tmp.Interface()); err == nil {
+		rv.Elem().Set(tmp.Elem())
 	}
 	return expect
 }
@@ -430,18 +476,39 @@ func (c *Configuration) UnmarshalKey(key string, rawVal any, opts ...GetOption) 
 }
 
 func (c *Configuration) find(key string) any {
-	dd, ok := c.keyMap.Load(key)
-	if ok {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	if dd, ok := c.keyMap.Load(key); ok {
 		return dd
 	}
 
 	paths := strings.Split(key, c.keyDelim)
+	var cur any = c.override
+	for _, p := range paths {
+		m, ok := cur.(map[string]any)
+		if !ok {
+			m2, err := cast.ToStringMapE(cur)
+			if err != nil {
+				cur = nil
+				break
+			}
+			m = m2
+		}
+		cur, ok = m[p]
+		if !ok {
+			cur = nil
+			break
+		}
+	}
+	c.keyMap.Store(key, cur)
+	return cur
+}
+
+// Traverse returns flattened configuration map with the given separator.
+func (c *Configuration) Traverse(sep string) map[string]any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	m := xmap.DeepSearchInMap(c.override, paths[:len(paths)-1]...)
-	dd = m[paths[len(paths)-1]]
-	c.keyMap.Store(key, dd)
-	return dd
+	return c.traverse(sep)
 }
 
 func lookup(prefix string, target map[string]any, data map[string]any, sep string) {
