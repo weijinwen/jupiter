@@ -8,7 +8,7 @@ XLog 是 Jupiter 框架的日志组件，基于 [Zap](https://github.com/uber-go
 - 支持多种日志级别（Debug、Info、Warn、Error、DPanic、Panic、Fatal）
 - 支持日志文件自动轮转
 - 支持异步日志写入
-- 支持动态调整日志级别
+- 支持通过配置设置日志级别（初始化/配置加载时生效）
 - 支持上下文传递日志
 - 内置指标采集
 - 支持多日志实例
@@ -37,13 +37,13 @@ maxSize = 500
 maxAge = 7
 # 最多保留的备份文件数
 maxBackup = 10
-# 日志刷盘间隔
+# 日志文件轮转间隔（传给 rotate.Interval，不是刷盘间隔）
 interval = "24h"
 # 是否启用异步写入
 async = true
-# 是否启用队列模式
+# 是否启用队列模式（预留字段，当前未实现/未生效）
 queue = false
-# 队列休眠时间
+# 队列休眠时间（预留字段，当前未实现/未生效）
 queueSleep = "100ms"
 # 是否启用调试模式（输出到控制台）
 debug = false
@@ -86,6 +86,8 @@ level = "warn"
 package main
 
 import (
+    "errors"
+
     "github.com/weijinwen/jupiter/pkg/xlog"
 )
 
@@ -93,6 +95,7 @@ func main() {
     // 使用默认日志
     xlog.Info("application started", xlog.String("version", "1.0.0"))
     xlog.Debug("debug message", xlog.Int("count", 100))
+    err := errors.New("something failed")
     xlog.Error("error occurred", xlog.FieldErr(err))
 }
 ```
@@ -117,8 +120,8 @@ func main() {
         Dir:   "/tmp/logs",
         Level: "debug",
     }
-    logger := config.Build()
-    logger.Debug("debug message")
+    logger2 := config.Build()
+    logger2.Debug("debug message")
 }
 ```
 
@@ -132,16 +135,18 @@ XLog 支持以下日志级别，按严重程度从低到高排列：
 | `info` | 普通信息，记录正常流程 |
 | `warn` | 警告信息，可能存在问题 |
 | `error` | 错误信息，功能异常 |
-| `dpanic` | 开发环境 panic，生产环境仅记录 |
+| `dpanic` | 记录日志；当前 xlog 未启用 zap development 模式，因此不会 panic（与 zap 默认语义不同） |
 | `panic` | 严重错误，记录后 panic |
 | `fatal` | 致命错误，记录后退出程序 |
 
-### 动态设置日志级别
+### 设置日志级别
 
 ```toml
 [jupiter.logger.default]
 level = "error"
 ```
+
+说明：日志级别在 `Build()` 时解析（非法级别会 panic）；通过配置加载（`conf.OnLoaded`，包括 `--config` 加载）时会按配置重建 logger。当前源码未提供运行时 `SetLevel` 接口，配置热更新只触发 `OnChange`/`reflush`，不会再次触发 `OnLoaded`，因此修改配置文件不会动态改变已有 logger 的级别。
 
 ## 日志方法
 
@@ -154,17 +159,18 @@ xlog.Info("message", xlog.Int("count", 100))
 xlog.Warn("message", xlog.FieldErr(err))
 xlog.Error("message", xlog.Any("data", obj))
 
-// 使用格式化
-xlog.Debugf("debug %s", "message")
-xlog.Infof("info %s", "message")
-xlog.Warnf("warn %s", "message")
-xlog.Errorf("error %s", "message")
-
-// 使用键值对
-xlog.Debugw("debug", "key", "value")
-xlog.Infow("info", "key", "value")
-xlog.Warnw("warn", "key", "value")
-xlog.Errorw("error", "key", "value")
+// 包级仅导出结构化方法（Debug/Info/Warn/Error/DPanic/Panic/Fatal）；
+// 如需格式化或键值对写法，通过 Logger 的 Sugar() 调用：
+logger := xlog.Default()
+sugar := logger.Sugar()
+sugar.Debugf("debug %s", "message")
+sugar.Infof("info %s", "message")
+sugar.Warnf("warn %s", "message")
+sugar.Errorf("error %s", "message")
+sugar.Debugw("debug", "key", "value")
+sugar.Infow("info", "key", "value")
+sugar.Warnw("warn", "key", "value")
+sugar.Errorw("error", "key", "value")
 ```
 
 ### 带上下文的日志
@@ -197,12 +203,12 @@ func main() {
 logger := xlog.With(xlog.String("service", "user"), xlog.String("version", "1.0.0"))
 logger.Info("message") // 会自动包含 service 和 version 字段
 
-// 添加选项
-logger := xlog.WithOptions(zap.AddCallerSkip(1))
+// 添加选项（需要显式导入 "go.uber.org/zap"）
+logger2 := xlog.WithOptions(zap.AddCallerSkip(1))
 
 // 命名日志
-logger := xlog.Named("user.service")
-logger.Info("message") // logger 字段会显示 user.service
+logger3 := xlog.Named("user.service")
+logger3.Info("message") // logger 字段会显示 user.service
 ```
 
 ## 预定义字段
@@ -308,7 +314,7 @@ maxSize = 500
 maxAge = 7
 # 最多保留的备份文件数
 maxBackup = 10
-# 日志刷盘间隔
+# 日志文件轮转间隔（传给 rotate.Interval）
 interval = "24h"
 ```
 
@@ -317,7 +323,7 @@ interval = "24h"
 - 当单个日志文件达到 `maxSize` 时，自动创建新文件
 - 超过 `maxAge` 天的日志文件会被自动删除
 - 备份文件数量不超过 `maxBackup`
-- 支持按时间间隔自动刷盘
+- `interval` 作为轮转检查间隔传给 rotate，不是刷盘间隔；日志缓冲刷盘由异步写缓冲按固定 5 秒间隔进行
 
 ## 异步日志
 
@@ -329,7 +335,7 @@ XLog 支持异步日志写入，提高日志性能：
 async = true
 ```
 
-异步日志会将日志先写入内存缓冲区，然后定期刷盘。在应用关闭时，会自动刷新缓冲区。
+异步日志会将日志先写入内存缓冲区（默认 256KB），由 `zapcore.BufferedWriteSyncer` 按固定 5 秒间隔刷盘，并在应用停止钩子 `Stage_AfterStop` 时调用 `Sync()` 刷新缓冲区。
 
 ## 调试模式
 
@@ -350,7 +356,7 @@ config := xlog.Config{
 logger := config.Build()
 ```
 
-调试模式下，日志会以彩色格式输出到控制台，便于开发调试。
+调试模式（`debug = true`）下，日志会输出到 stdout 并使用 ConsoleEncoder，同时对日志级别文本着色（`EncodeLevel` 设为 `DebugEncodeLevel`）。另外，环境变量 `JUPITER_MODE=dev`（或测试模式）也会让日志输出到 stdout 并使用 ConsoleEncoder，即使 `debug = false`。
 
 ## 多日志实例
 
@@ -388,7 +394,7 @@ XLog 内置了日志指标采集功能，会自动记录各级别日志的数量
 
 ```go
 // 指标名称: log_level_total
-// 标签: name（日志名称）, level（日志级别）
+// 标签: name（日志名称）, lv（日志级别字符串，见 pkg/core/metric/metric.go 的 LogLevelCounter）
 ```
 
 可以通过 Prometheus 采集这些指标，用于监控日志输出情况。
@@ -421,8 +427,8 @@ xlog.Info("user login",
     xlog.Int64("timestamp", time.Now().Unix()),
 )
 
-// 不推荐：使用格式化字符串
-xlog.Infof("user %s login from %s at %d", userID, clientIP, time.Now().Unix())
+// 不推荐：使用格式化字符串（可通过 xlog.Default().Sugar().Infof 调用）
+xlog.Default().Sugar().Infof("user %s login from %s at %d", userID, clientIP, time.Now().Unix())
 ```
 
 ### 3. 错误日志记录
@@ -459,6 +465,8 @@ func process(ctx context.Context, req *Request) {
 
 ### 5. 日志配置建议
 
+生产环境配置：
+
 ```toml
 # 生产环境配置
 [jupiter.logger.default]
@@ -467,7 +475,11 @@ async = true          # 启用异步写入
 maxSize = 500         # 单文件最大 500MB
 maxAge = 7            # 保留 7 天
 maxBackup = 10        # 最多 10 个备份
+```
 
+开发环境配置（与生产环境二选一，不要写在同一份 TOML 的同名 table 中）：
+
+```toml
 # 开发环境配置
 [jupiter.logger.default]
 level = "debug"       # 记录所有级别

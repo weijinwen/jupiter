@@ -43,7 +43,13 @@ func (opts HistogramVecOpts) Build() *histogramVec {
 			Help:      opts.Help,
 			Buckets:   opts.Buckets,
 		}, opts.Labels)
-	prometheus.MustRegister(vec)
+	if err := prometheus.Register(vec); err != nil {
+		if are, ok := err.(prometheus.AlreadyRegisteredError); ok {
+			if existing, ok := are.ExistingCollector.(*prometheus.HistogramVec); ok {
+				return &histogramVec{HistogramVec: existing}
+			}
+		}
+	}
 	return &histogramVec{
 		HistogramVec: vec,
 	}

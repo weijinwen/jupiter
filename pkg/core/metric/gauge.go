@@ -41,7 +41,13 @@ func (opts GaugeVecOpts) Build() *gaugeVec {
 			Name:      opts.Name,
 			Help:      opts.Help,
 		}, opts.Labels)
-	prometheus.MustRegister(vec)
+	if err := prometheus.Register(vec); err != nil {
+		if are, ok := err.(prometheus.AlreadyRegisteredError); ok {
+			if existing, ok := are.ExistingCollector.(*prometheus.GaugeVec); ok {
+				return &gaugeVec{GaugeVec: existing}
+			}
+		}
+	}
 	return &gaugeVec{
 		GaugeVec: vec,
 	}

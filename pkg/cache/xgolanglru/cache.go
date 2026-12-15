@@ -2,7 +2,6 @@ package xgolanglru
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/hashicorp/golang-lru/v2/expirable"
 	"github.com/samber/lo"
@@ -17,7 +16,6 @@ type localStorage[K comparable, V any] struct {
 }
 
 func (l *localStorage[K, V]) GetCacheMapOrigin(key string, ids []K) (v map[K]V, idsNone []K) {
-	var zero V
 	v = make(map[K]V)
 	idsNone = make([]K, 0, len(ids))
 
@@ -27,9 +25,7 @@ func (l *localStorage[K, V]) GetCacheMapOrigin(key string, ids []K) (v map[K]V, 
 		cacheKey := l.getKey(key, id)
 		value, ok := l.Cache.Get(cacheKey)
 		if ok {
-			if !reflect.DeepEqual(value, zero) {
-				v[id] = value
-			}
+			v[id] = value
 		} else {
 			idsNone = append(idsNone, id)
 		}

@@ -20,12 +20,12 @@ MeiliSearch 是一个轻量级、快速、开源的搜索引擎。本组件提�
 MeiliSearch 组件的基本配置项如下：
 
 ```toml
-[search.default]
+[jupiter.search.default]
 # MeiliSearch 服务器地址
 addr = "http://localhost:7700"
 # API 密钥
 apiKey = "your-api-key"
-# 请求超时时间
+# 建连超时时间（传给 net.Dialer.Timeout，不是请求总超时）
 timeout = "3000ms"
 # 保持连接时间
 keepAlive = "30s"
@@ -41,7 +41,7 @@ disableKeepAlives = false
 maxConnsPerHost = 100
 # 响应头超时时间
 responseHeaderTimeout = "30s"
-# 创建连接失败时的处理方式："panic" 或 "error"
+# 创建连接失败时的处理方式（当前字段未生效）
 onDialError = "panic"
 # 重试次数
 retry = 2
@@ -51,13 +51,15 @@ retryWaitTime = "200ms"
 slowThreshold = "1s"
 ```
 
+> **配置键前缀**：`meilisearch.StdConfig("default")` 实际查找 `jupiter.search.default`；缺少 `jupiter.` 前缀时，`RawConfig` 会因 `UnmarshalKey` 失败直接 panic，而不是回落默认值。
+
 ### 功能开关
 
 MeiliSearch 组件提供了多个功能开关，可以根据需要启用或禁用特定功能：
 
 ```toml
-[search.default]
-# 是否启用调试模式
+[jupiter.search.default]
+# 是否启用调试模式（当前字段未生效；调试输出由运行环境 xdebug.IsDevelopmentMode() 决定）
 debug = false
 # 是否启用指标收集
 enableMetric = true
@@ -68,7 +70,7 @@ enableAccessLog = false
 ### 完整配置示例
 
 ```toml
-[search.default]
+[jupiter.search.default]
 addr = "http://localhost:7700"
 apiKey = "your-api-key"
 timeout = "3000ms"
@@ -99,6 +101,7 @@ import (
     "context"
     "fmt"
     
+    ms "github.com/meilisearch/meilisearch-go"
     "github.com/weijinwen/jupiter/pkg/store/meilisearch"
 )
 
@@ -111,10 +114,11 @@ func main() {
     }
     
     // 在指定索引上执行搜索
-    resp, err := client.Search(ctx, "products", &meilisearch.SearchRequest{
+    // 注意：Jupiter 包装包未重导出上游 SDK 类型，需通过 ms 别名引用
+    resp, err := client.Search(ctx, "products", &ms.SearchRequest{
         Query: "laptop",
         Page:  1,
-        HitsPerPage: meilisearch.Int64Ptr(20),
+        HitsPerPage: ms.Int64Ptr(20),
     })
     if err != nil {
         panic(err)
@@ -153,8 +157,9 @@ func main() {
         SetPage(1).
         SetHitsPerPage(10)
     
-    // 执行搜索
-    resp, err := client.Search(ctx, "products", builder.Build())
+    // 执行搜索（Builder.Build() 返回的是值，Client.Search 需要指针）
+    request := builder.Build()
+    resp, err := client.Search(ctx, "products", &request)
     if err != nil {
         panic(err)
     }
@@ -168,6 +173,7 @@ func main() {
 ### 文档操作
 
 ```go
+// 需导入 ms "github.com/meilisearch/meilisearch-go"（上游类型未由 Jupiter 包装包重导出）
 ctx := context.Background()
 // 添加文档
 docs := []map[string]any{
@@ -187,14 +193,14 @@ if err != nil {
 
 // 获取单个文档
 var result map[string]any
-err = client.GetDocument(ctx, "products", "1", &meilisearch.DocumentQuery{}, &result)
+err = client.GetDocument(ctx, "products", "1", &ms.DocumentQuery{}, &result)
 if err != nil {
     panic(err)
 }
 
 // 获取多个文档
-var results meilisearch.DocumentsResult
-err = client.GetDocuments(ctx, "products", &meilisearch.DocumentsQuery{
+var results ms.DocumentsResult
+err = client.GetDocuments(ctx, "products", &ms.DocumentsQuery{
     Limit: 10,
 }, &results)
 if err != nil {
@@ -237,21 +243,23 @@ builder := meilisearch.NewBuilder().
 
 ```go
 type ProductFilter struct {
-    Name     string `filter:"name,op=CONTAINS"`
-    Price    int    `filter:"price,op=>="`
-    Category string `filter:"category,op=IN"`
+    Name     string   `filter:"name,op=CONTAINS"`
+    Price    int      `filter:"price,op=>="`
+    Category []string `filter:"category,op=IN"`
 }
 
 filter := ProductFilter{
     Name:     "laptop",
     Price:    1000,
-    Category: "electronics",
+    Category: []string{"electronics"},
 }
 
 builder := meilisearch.NewBuilder().
     SetQuery("").
     AddFilterStruct(filter)
 ```
+
+> `IN` / `NOT IN` 需要切片类型的值（如 `[]string`）；传入单个字符串会产生空列表。
 
 ### 组合过滤条件
 
@@ -397,7 +405,7 @@ MeiliSearch 组件内置了重试机制，可以在网络请求失败或服务�
 ### 重试配置
 
 ```toml
-[search.default]
+[jupiter.search.default]
 retry = 3                    # 最多重试 3 次
 retryWaitTime = "100ms"      # 初始等待时间 100ms
 ```
@@ -408,12 +416,12 @@ retryWaitTime = "100ms"      # 初始等待时间 100ms
 
 1. **HTTP 请求失败**：网络错误、连接超时等
 2. **服务器错误**：HTTP 状态码为 5xx 的服务器内部错误
-3. **搜索操作失败**：搜索请求执行失败
+
+4xx 响应（如搜索参数错误）不会触发重试。
 
 ### 重试策略
 
-- 采用指数退避算法，每次重试等待时间会翻倍
-- 添加随机抖动，避免多个请求同时重试造成的雷群效应
+- 基础等待时间逐次翻倍，并叠加随机抖动，避免多个请求同时重试造成惊群效应
 - 重试次数耗尽后，返回最后一次的错误
 
 ```go
@@ -425,25 +433,20 @@ if err != nil {
 }
 
 // 执行搜索，失败时会自动重试
-resp, err := client.Search(ctx, "products", &meilisearch.SearchRequest{
+resp, err := client.Search(ctx, "products", &ms.SearchRequest{
     Query: "laptop",
 })
 if err != nil {
-    // 重试次数耗尽后的错误处理
-    if errors.Is(err, meilisearch.ErrMaxRetriesExceeded) {
-        // 处理超过最大重试次数的错误
-    }
+    // 重试次数耗尽后的错误处理（ErrMaxRetriesExceeded 当前仅定义、未被返回）
+    _ = resp
 }
 ```
 
 ## 错误状态收敛
 
-为了减少 Prometheus 指标的基数，MeiliSearch 组件会对错误信息进行收敛处理。系统会根据错误信息的前缀将其归类到有限的状态类别中：
+为了减少 Prometheus 指标的基数，MeiliSearch 组件会对错误信息进行收敛处理。传输层只识别以 `meilisearch`、`request`、`search`、`server` 开头的错误前缀，并截取到第一个 `:` 之前作为指标状态标签，其余记为 `Unknown`：
 
-- **meilisearch**：MeiliSearch 相关错误
-- **request**：HTTP 请求相关错误
-- **search**：搜索操作相关错误
-- **server**：服务器相关错误
+- 传输层实际产生的错误文本为 `request failed: ...`、`server error: ...`，因此指标标签实际可能为 `request failed`、`server error`
 - **Unknown**：未知错误类型
 
 这种收敛机制可以避免因错误信息变化过大而导致 Prometheus 指标标签过多的问题。
@@ -466,12 +469,15 @@ type ProductFilter struct {
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
-| `field` | 字段名 | 结构体字段名 |
+| `field` | 字段名（标签第一段，必须显式填写） | 无默认值 |
 | `op` | 操作符 | `=` |
 | `required` | 是否必填 | `false` |
 | `ignorezero` | 是否忽略零值 | `true` |
 | `nested` | 是否嵌套结构体 | `false` |
 | `datefmt` | 日期格式 | - |
+| `group` / `transform` / `validate` / `deps` | 当前仅被解析，尚未参与过滤逻辑 | - |
+
+> 实际生效的标签项为 `op`、`required`、`ignorezero`、`ignorezero=false`、`nested`、`datefmt`。自定义验证器/转换器按字段名（`filterTag.Field`）在 `RegisterValidator` / `RegisterTransformer` 注册表中查找，而不是按 `validate=` / `transform=` 的值；`group` 请使用 `AddFilterStructWithGroup` 进行分组。
 
 ### 支持的操作符
 
@@ -488,6 +494,7 @@ type ProductFilter struct {
 | `EXISTS` | 存在 |
 | `NOT EXISTS` | 不存在 |
 | `CONTAINS` | 包含 |
+| `NOT CONTAINS` | 不包含 |
 
 ## 高级功能
 
@@ -507,6 +514,7 @@ builder.RegisterValidator("age", func(value any) error {
 })
 
 // 在结构体中使用
+// 说明：验证器按字段名 "age" 查找，validate= 仅被解析、当前不参与行为
 type UserFilter struct {
     Age int `filter:"age,validate=age"`
 }
@@ -526,6 +534,7 @@ builder.RegisterTransformer("email", func(value any) any {
 })
 
 // 在结构体中使用
+// 说明：转换器按字段名 "email" 查找，transform= 仅被解析、当前不参与行为
 type UserFilter struct {
     Email string `filter:"email,transform=email"`
 }
@@ -561,24 +570,13 @@ builder.ApplyFilterGroup("high_quality")
 
 ## 错误处理
 
-```go
-var (
-    // ErrIndexNotFound 表示索引不存在
-    ErrIndexNotFound = errors.New("meilisearch index not found")
+以下错误由 `pkg/store/meilisearch` 直接导出，可直接用于比较：
 
-    // ErrTaskFailed 表示任务执行失败
-    ErrTaskFailed = errors.New("meilisearch task failed")
-
-    // ErrInvalidFilter 表示无效的过滤条件
-    ErrInvalidFilter = errors.New("invalid filter condition")
-
-    // ErrSlowQuery 表示查询过慢
-    ErrSlowQuery = errors.New("meilisearch slow query")
-
-    // ErrMaxRetriesExceeded 表示超过最大重试次数
-    ErrMaxRetriesExceeded = errors.New("meilisearch max retries exceeded")
-)
-```
+- `ErrIndexNotFound`：索引不存在
+- `ErrTaskFailed`：任务执行失败
+- `ErrInvalidFilter`：无效的过滤条件
+- `ErrSlowQuery`：查询过慢
+- `ErrMaxRetriesExceeded`：超过最大重试次数（当前仅定义，包内未返回该错误）
 
 ## 注意事项
 

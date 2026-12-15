@@ -22,7 +22,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
-	"github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/hooks"
 	"github.com/weijinwen/jupiter/pkg/server"
 )
@@ -148,12 +147,10 @@ func TestApplication_isDisable(t *testing.T) {
 
 	// 默认不禁用任何功能
 	assert.False(t, app.isDisable(DisableParserFlag))
-	assert.False(t, app.isDisable(DisableLoadConfig))
 
 	// 禁用特定功能
 	app.disableMap[DisableParserFlag] = true
 	assert.True(t, app.isDisable(DisableParserFlag))
-	assert.False(t, app.isDisable(DisableLoadConfig))
 }
 
 // TestApplication_parseFlags 测试解析命令行参数
@@ -194,12 +191,6 @@ func TestApplication_Stop(t *testing.T) {
 
 	// 添加服务器
 	app.servers = append(app.servers, server1)
-
-	// 启动一个goroutine来处理cycle.Done()
-	go func() {
-		// 模拟cycle.Done()的行为
-		<-app.cycle.Done()
-	}()
 
 	// 停止应用
 	err := app.Stop()
@@ -246,14 +237,6 @@ func TestApplication_startServers(t *testing.T) {
 // TestApplication_WithOptions 测试应用选项
 func TestApplication_WithOptions(t *testing.T) {
 	app := DefaultApp()
-
-	// 使用自定义配置解析器选项
-	customParser := func(data []byte, v any) error {
-		return nil
-	}
-
-	app.WithOptions(WithConfigParser(customParser))
-	assert.Equal(t, conf.Unmarshaller(customParser), app.configParser)
 
 	// 使用禁用选项
 	app.WithOptions(WithDisable(DisableParserFlag))

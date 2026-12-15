@@ -2,6 +2,7 @@ package governor
 
 import (
 	"fmt"
+	"os"
 
 	"github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
@@ -11,6 +12,9 @@ import (
 
 // ModName ..
 const ModName = "govern"
+
+// AuthTokenEnv governor 鉴权 token 的环境变量名。
+const AuthTokenEnv = "JUPITER_GOVERNOR_AUTH_TOKEN"
 
 // Config ...
 type Config struct {
@@ -23,6 +27,9 @@ type Config struct {
 
 	// ServiceAddress service address in registry info, default to 'Host:Port'
 	ServiceAddress string
+
+	// AuthToken 敏感端点鉴权 token；为空时仅允许本机 loopback 访问
+	AuthToken string `json:"authToken" toml:"authToken"`
 }
 
 // StdConfig represents Standard gRPC Server config
@@ -50,13 +57,18 @@ func RawConfig(key string) *Config {
 // DefaultConfig represents default config
 // User should construct config base on DefaultConfig
 func DefaultConfig() *Config {
+	host := flag.String("host")
+	if host == "" {
+		host = "127.0.0.1"
+	}
 
 	return &Config{
 		Enable:     true,
-		Host:       flag.String("host"),
+		Host:       host,
 		Network:    "tcp4",
 		Port:       9093,
 		IsRegistry: false,
+		AuthToken:  os.Getenv(AuthTokenEnv),
 		logger:     xlog.Jupiter().With(xlog.FieldMod(ModName)),
 	}
 }

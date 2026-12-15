@@ -37,7 +37,13 @@ func (opts CounterVecOpts) Build() *counterVec {
 			Name:      opts.Name,
 			Help:      opts.Help,
 		}, opts.Labels)
-	prometheus.MustRegister(vec)
+	if err := prometheus.Register(vec); err != nil {
+		if are, ok := err.(prometheus.AlreadyRegisteredError); ok {
+			if existing, ok := are.ExistingCollector.(*prometheus.CounterVec); ok {
+				return &counterVec{CounterVec: existing}
+			}
+		}
+	}
 	return &counterVec{
 		CounterVec: vec,
 	}

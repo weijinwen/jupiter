@@ -38,7 +38,13 @@ func (opts SummaryVecOpts) Build() *summaryVec {
 			Name:      opts.Name,
 			Help:      opts.Help,
 		}, opts.Labels)
-	prometheus.MustRegister(vec)
+	if err := prometheus.Register(vec); err != nil {
+		if are, ok := err.(prometheus.AlreadyRegisteredError); ok {
+			if existing, ok := are.ExistingCollector.(*prometheus.SummaryVec); ok {
+				return &summaryVec{SummaryVec: existing}
+			}
+		}
+	}
 	return &summaryVec{
 		SummaryVec: vec,
 	}

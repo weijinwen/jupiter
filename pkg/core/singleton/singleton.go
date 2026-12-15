@@ -1,16 +1,16 @@
 package singleton
 
 import (
+	"strconv"
 	"sync"
 
-	"github.com/spf13/cast"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
 )
 
 var singleton sync.Map
 
 func genkey(module constant.Module, key string) string {
-	return cast.ToString(int(module)) + key
+	return strconv.Itoa(int(module)) + ":" + key
 }
 
 func Load(module constant.Module, key string) (any, bool) {

@@ -37,7 +37,10 @@ import (
 )
 
 func main() {
-    app := jupiter.New()
+    app, err := jupiter.New()
+    if err != nil {
+        panic(err)
+    }
 
     // 注册命令
     worker.RegisterFunc("send-email", func(ctx context.Context) error {
@@ -46,7 +49,9 @@ func main() {
         return nil
     })
 
-    app.Run()
+    if err := app.Run(); err != nil {
+        panic(err)
+    }
 }
 ```
 
@@ -77,15 +82,17 @@ worker.Register(&DataSyncCommand{
 ### 3. 命令行执行
 
 ```bash
-# 执行命令（默认30分钟超时）
-go run main.go --cmd=send-email
+# 执行命令（默认30分钟超时，需通过 --config 加载配置以触发 OnLoaded 注册执行钩子）
+go run main.go --config=config.toml --cmd=send-email
 
 # 指定超时时间
-go run main.go --cmd=send-email --cmd-timeout=5m
+go run main.go --config=config.toml --cmd=send-email --cmd-timeout=5m
 
 # 支持的格式：ns, us, ms, s, m, h
-go run main.go --cmd=send-email --cmd-timeout=300s
+go run main.go --config=config.toml --cmd=send-email --cmd-timeout=300s
 ```
+
+说明：命令执行钩子注册在 `conf.OnLoaded` 回调中，因此需要通过 `--config=...` 触发配置加载（或手动调用 `conf.LoadFromReader`/`conf.LoadFromDataSource` 触发 `OnLoaded`），否则只传 `--cmd` 不会执行命令。
 
 ## 增强功能
 
@@ -127,7 +134,7 @@ worker.Register(chain)
 
 执行命令链：
 ```bash
-go run main.go --cmd=chain
+go run main.go --config=config.toml --cmd=chain
 ```
 
 ### 可中断的命令链
@@ -155,13 +162,27 @@ func step2(ctx context.Context) error {
 }
 ```
 
+注意：`ChainWithStop` 创建的命令名称为 `chain-with-stop`（普通 `Chain` 为 `chain`），命令行执行时使用 `--cmd=chain-with-stop`。`ErrStopChain` 仅被 `ChainWithStop` 识别为正常停止，普通 `Chain` 会将其当作普通错误返回。
+
+### 命令列表与手动执行
+
+```go
+// 列出所有已注册命令（无序）
+names := worker.List()
+
+// 手动执行指定命令（返回 error，找不到命令时返回 command not found: <name>）
+err := worker.Execute(context.Background(), "send-email")
+```
+
+`worker.CommandFunc` 的 `Name()` 固定返回 `"anonymous"`（直接 `worker.Register(cmdFunc)` 时以该名称注册/覆盖）；包装 `worker.WithTimeout(cmd, timeout)` 不改变内部命令的名称。
+
 ## 配置选项
 
 ### 命令行参数
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
-| `--cmd` | 要执行的命令名称 | - |
+| `--cmd` | 要执行的命令名称 | 空字符串（不指定时不执行命令） |
 | `--cmd-timeout` | 命令执行超时时间 | 30m |
 
 ### 示例配置
@@ -177,7 +198,10 @@ func step2(ctx context.Context) error {
 
 ```go
 func main() {
-    app := jupiter.New()
+    app, err := jupiter.New()
+    if err != nil {
+        panic(err)
+    }
 
     app.RegisterWorker("migrate-users", func(ctx context.Context) error {
         // 从旧表迁移用户数据到新表
@@ -192,7 +216,10 @@ func main() {
 
 ```go
 func main() {
-    app := jupiter.New()
+    app, err := jupiter.New()
+    if err != nil {
+        panic(err)
+    }
 
     // 注册清理任务
     app.RegisterWorker("cleanup-logs", func(ctx context.Context) error {
@@ -213,8 +240,8 @@ func main() {
 通过 cron 定时调用：
 ```bash
 # 添加到 crontab
-0 2 * * * cd /app && ./myapp --cmd=cleanup-logs
-0 6 * * * cd /app && ./myapp --cmd=generate-report
+0 2 * * * cd /app && ./myapp --config=config.toml --cmd=cleanup-logs
+0 6 * * * cd /app && ./myapp --config=config.toml --cmd=generate-report
 ```
 
 ### 3. 数据库维护
@@ -228,10 +255,11 @@ app.RegisterWorker("optimize-db", func(ctx context.Context) error {
 
 ## 注意事项
 
-1. **命令执行完成后会退出程序**，仅用于一次性任务
+1. **命令执行完成后会退出程序**：命令在 `Run()` 的 `Stage_BeforeRun` 钩子中执行，成功调用 `os.Exit(0)`、失败调用 `os.Exit(1)`，会跳过后续 `Stage_AfterStop` 等清理流程（`app.clean()` 也不会执行），仅用于一次性任务
 2. **未指定 `--cmd` 时正常运行应用**，不会触发命令执行
 3. **命令名称唯一**，后注册的同名命令会覆盖之前的
-4. **超时时间从配置加载后开始计算**
+4. **超时时间从命令开始执行（`Stage_BeforeRun` 钩子执行）时开始计算**：`conf.OnLoaded` 阶段只解析 `--cmd-timeout`（格式错误时回落到默认 30m），真正创建 `context.WithTimeout` 是命令即将执行时
+5. **命令执行依赖配置加载触发 `OnLoaded`**，命令行请携带 `--config=...`
 
 ## 完整示例
 
@@ -248,7 +276,10 @@ import (
 )
 
 func main() {
-    app := jupiter.New()
+    app, err := jupiter.New()
+    if err != nil {
+        panic(err)
+    }
 
     // 注册数据导出命令
     worker.RegisterFunc("export-data", func(ctx context.Context) error {
@@ -296,11 +327,11 @@ func main() {
 # 正常启动应用
 go run main.go
 
-# 执行导出命令（默认30分钟超时）
-go run main.go --cmd=export-data
+# 执行导出命令（默认30分钟超时，需 --config）
+go run main.go --config=config.toml --cmd=export-data
 
-# 执行带超时的命令
-go run main.go --cmd=anonymous --cmd-timeout=10s
+# 执行带超时的命令（CommandFunc 名称为 anonymous；--cmd-timeout 会覆盖内部 WithTimeout 之外的执行上下文超时）
+go run main.go --config=config.toml --cmd=anonymous --cmd-timeout=10s
 ```
 
 ## 下一步

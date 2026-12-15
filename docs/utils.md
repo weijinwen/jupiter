@@ -4,7 +4,6 @@
 
 ## 目录
 
-- [xattr](#xattr) - 属性键值对管理工具
 - [xbuffer](#xbuffer) - 无界缓冲区实现
 - [xcast](#xcast) - 类型转换工具
 - [xcrypto](#xcrypto) - 加密解密工具
@@ -12,13 +11,11 @@
 - [xdebug](#xdebug) - 调试辅助工具
 - [xdefer](#xdefer) - 延迟执行栈管理
 - [xerror](#xerror) - 错误处理工具
-- [xfieldmask](#xfieldmask) - 字段掩码工具
 - [xfile](#xfile) - 文件操作工具
 - [xgo](#xgo) - 并发控制工具
 - [xmap](#xmap) - Map 操作工具
 - [xmath](#xmath) - 数学运算工具
 - [xnet](#xnet) - 网络相关工具
-- [xp2c](#xp2c) - 负载均衡工具
 - [xrand](#xrand) - 随机数生成工具
 - [xreflect](#xreflect) - 反射工具
 - [xretry](#xretry) - 重试机制工具
@@ -26,54 +23,6 @@
 - [xstring](#xstring) - 字符串处理工具
 - [xstruct](#xstruct) - 结构体操作工具
 - [xtime](#xtime) - 时间处理工具
-
----
-
-## xattr
-
-### 功能说明
-
-`xattr` 提供了一个简单的键值对属性管理工具，用于存储和检索任意类型的键值对数据。
-
-### 主要方法
-
-- `New(kvs ...interface{}) *Attributes` - 创建一个新的属性对象
-- `WithValues(kvs ...interface{}) *Attributes` - 添加键值对并返回新对象
-- `Value(key interface{}) interface{}` - 获取指定键的值
-
-### 使用示例
-
-```go
-package main
-
-import (
-    "fmt"
-    "github.com/weijinwen/jupiter/pkg/util/xattr"
-)
-
-func main() {
-    // 创建属性对象
-    attrs := xattr.New("name", "张三", "age", 25, "active", true)
-    
-    // 获取值
-    name := attrs.Value("name")
-    age := attrs.Value("age")
-    active := attrs.Value("active")
-    
-    fmt.Printf("姓名: %v, 年龄: %v, 活跃: %v\n", name, age, active)
-    
-    // 添加新属性
-    newAttrs := attrs.WithValues("email", "zhangsan@example.com")
-    email := newAttrs.Value("email")
-    fmt.Printf("邮箱: %v\n", email)
-}
-```
-
-### 最佳实践
-
-- 使用 `xattr` 管理配置项或元数据
-- 键值对参数必须成对出现，否则会触发 panic
-- 适合存储临时属性或配置信息
 
 ---
 
@@ -142,6 +91,9 @@ func main() {
 
 - `ToInt64Slice(i interface{}) []int64` - 将接口转换为 `[]int64` 类型
 - `ToInt64SliceE(i interface{}) ([]int64, error)` - 带错误检查的转换
+- 其他转换：`ToInt`/`ToIntE`、`ToInt64`/`ToInt64E`、`ToUint`/`ToUintE`、`ToUint64`/`ToUint64E`、`ToFloat64`/`ToFloat64E`、`ToBool`/`ToBoolE`、`ToString`/`ToStringE`、`ToTime`/`ToTimeE`
+- 切片/Map：`ToSlice`/`ToSliceE`、`ToIntSlice`/`ToIntSliceE`、`ToFloat64Slice`/`ToFloat64SliceE`、`ToStringSlice`/`ToStringSliceE`、`ToMap`/`ToMapE`、`ToStringMap`/`ToStringMapE`、`ToStringMapString`/`ToStringMapStringE`、`ToStringMapStringSlice`/`ToStringMapStringSliceE`、`ToStringSliceMapString`/`ToStringSliceMapStringE`
+- 指针与辅助：`ToIntPtr`/`ToInt64Ptr`/`ToBoolPtr`/`ToStringPtr`/`ToFloat64Ptr`、`ToPtr[T]`/`ToVal[T]`、`IsZero`/`IsNotZero`/`IsEmpty`/`IsNotEmpty`、`IntToString`/`Int64ToString`/`Float64ToString`、`StringToBool`/`StringToInt`/`StringToInt64`/`StringToFloat64`
 
 ### 使用示例
 
@@ -264,6 +216,10 @@ func main() {
 - `IsTestingMode() bool` - 检查是否为测试模式
 - `IfPanic(err error)` - 如果错误不为 nil 则 panic
 - `PrettyJsonPrint(message string, obj interface{})` - 打印格式化 JSON
+- `PrettyJsonByte(obj any) string` - 返回格式化 JSON 字符串
+- `PrettyKV(key, val string)`、`PrettyKVWithPrefix(prefix, key, val string)`、`PrettyMap(data map[string]any)` - 格式化打印
+- `PrintKVWithPrefix(prefix, key, val string)` - 带前缀打印键值对
+- `GetCurrentDirectory() string` - 获取当前工作目录
 
 ### 使用示例
 
@@ -391,38 +347,31 @@ func main() {
 
 ### 功能说明
 
-`xerror` 提供了一套完整的错误处理机制，包括错误码定义、错误转换、gRPC 错误兼容等功能，帮助开发者更好地管理和处理错误。
+`xerror` 是一个带调用栈信息的轻量错误包装工具（不依赖 gRPC/错误码），基于 `Error{Err, Message, Stack}` 提供创建、包装、消息补充与常见错误判断。
 
 ### 主要方法
 
-- `New(code codes.Code, message string) *Err` - 创建一个新的错误
-- `Convert(err error) *Err` - 将普通错误转换为 `*Err`
-- `WithMsg(msg string) *Err` - 设置错误消息
-- `WithData(data interface{}) *Err` - 设置错误数据
-- `GetEcode() int32` - 获取错误码
-- `GetMsg() string` - 获取错误消息
-- `GetData() interface{}` - 获取错误数据
-- `GRPCStatus() *status.Status` - 获取 gRPC 状态
+- `New(message string) *Error` / `Newf(format string, args ...interface{}) *Error` - 创建带消息和调用栈的错误
+- `Wrap(err error, message string) *Error` / `Wrapf(err error, format string, args ...interface{}) *Error` - 包装已有错误（`err == nil` 返回 nil）
+- `WithStack(err error) *Error` - 为已有错误补充调用栈
+- `WithMessage(err error, message string) *Error` / `WithMessagef(err error, format string, args ...interface{}) *Error` - 为错误追加消息
+- `(*Error).Error() string`、`Unwrap() error`、`Cause() error`、`Is(target error) bool`、`As(target interface{}) bool` - 标准错误链操作
+- `NotFound(resource string) *Error` / `NotFoundf(...) *Error` - 资源不存在错误
+- `InvalidInput(field, reason string) *Error` / `InvalidInputf(...) *Error` - 输入校验错误
+- `Internal(message string) *Error` / `Internalf(...) *Error` - 内部错误
+- `Unauthorized(message string) *Error`、`Forbidden(message string) *Error`、`Conflict(resource string) *Error`、`Timeout(operation string) *Error` - 常见错误构造器
+- `IsNotFound/IsInvalidInput/IsInternal/IsUnauthorized/IsForbidden/IsConflict/IsTimeout/IsClosed(err error) bool` - 基于错误消息子串的便捷判断
 
 ### 预定义错误
 
-- `OK` - 请求正常
-- `Canceled` - 操作取消
-- `Unknown` - 未知错误
-- `InvalidArgument` - 无效参数
-- `DeadlineExceeded` - 处理时间超过最后期限
-- `NotFound` - 访问链接不存在
-- `AlreadyExists` - 目标已存在
-- `PermissionDenied` - 权限不足
-- `ResourceExhausted` - 资源耗尽
-- `FailedPrecondition` - 前置条件出错
-- `Aborted` - 操作中途失败
-- `OutOfRange` - 操作超出有效范围
-- `Unimplemented` - 当前服务未实现
-- `Internal` - 服务内部异常
-- `Unavailable` - 服务当前不可用
-- `DataLoss` - 数据丢失
-- `Unauthenticated` - 未授权错误
+- `ErrNotFound` - not found
+- `ErrInvalidInput` - invalid input
+- `ErrInternal` - internal error
+- `ErrUnauthorized` - unauthorized
+- `ErrForbidden` - forbidden
+- `ErrConflict` - conflict
+- `ErrTimeout` - timeout
+- `ErrClosed` - closed
 
 ### 使用示例
 
@@ -430,90 +379,41 @@ func main() {
 package main
 
 import (
+    "errors"
     "fmt"
+
     "github.com/weijinwen/jupiter/pkg/util/xerror"
 )
 
 func main() {
-    // 创建自定义错误
-    customErr := xerror.New(xerror.InvalidArgument.Ecode, "用户名不能为空")
-    fmt.Printf("错误码: %d, 错误消息: %s\n", customErr.GetEcode(), customErr.GetMsg())
-    
-    // 使用预定义错误
-    err := xerror.NotFound.WithMsg("用户不存在")
-    fmt.Printf("错误: %s\n", err.Error())
-    
-    // 添加额外数据
-    errWithData := xerror.PermissionDenied.WithData(map[string]interface{}{
-        "resource": "user_profile",
-        "action":   "read",
-    })
-    fmt.Printf("错误数据: %v\n", errWithData.GetData())
-    
-    // 转换普通错误
-    normalErr := fmt.Errorf("数据库连接失败")
-    convertedErr := xerror.Convert(normalErr)
-    fmt.Printf("转换后的错误: %s\n", convertedErr.Error())
-    
-    // 修改错误消息
-    modifiedErr := xerror.Internal.WithMsg("数据库服务不可用")
-    fmt.Printf("修改后的错误: %s\n", modifiedErr.Error())
+    // 创建错误
+    err := xerror.New("用户名不能为空")
+    fmt.Println(err.Error())
+
+    // 资源不存在与便捷判断
+    notFoundErr := xerror.NotFound("user")
+    fmt.Println(notFoundErr.Error())
+    fmt.Println("is not found:", xerror.IsNotFound(notFoundErr))
+
+    // 包装与补充消息
+    wrapped := xerror.Wrap(errors.New("db down"), "查询用户失败")
+    fmt.Println(wrapped.Error())
+    fmt.Println("cause:", wrapped.Cause())
+
+    // 按字段构造输入错误
+    invalidErr := xerror.InvalidInput("age", "must be greater than 0")
+    fmt.Println(invalidErr.Error())
+
+    // 根据错误链判断
+    fmt.Println("is invalid input:", xerror.IsInvalidInput(invalidErr))
 }
 ```
 
 ### 最佳实践
 
-- 使用预定义错误码，保持错误处理的一致性
-- 使用 `WithData` 添加上下文信息，便于调试
-- 在 API 层使用 `xerror` 统一错误格式
-- 使用 `Convert` 将第三方库错误转换为框架错误
-
----
-
-## xfieldmask
-
-### 功能说明
-
-`xfieldmask` 提供了字段掩码功能，用于过滤或修剪 protobuf 消息中的字段，支持嵌套字段操作，常用于 API 响应中控制返回的字段。
-
-### 主要方法
-
-- `New(path []string) NestedFieldMask` - 创建一个新的字段掩码
-- `NewWithPaths(paths ...string) NestedFieldMask` - 使用多个路径创建字段掩码
-- `Filter(m proto.Message)` - 过滤消息，只保留掩码中指定的字段
-- `Prune(m proto.Message)` - 修剪消息，移除掩码中指定的字段
-- `Masked(path string) bool` - 检查路径是否被掩码覆盖
-
-### 使用示例
-
-```go
-package main
-
-import (
-    "fmt"
-    "github.com/weijinwen/jupiter/pkg/util/xfieldmask"
-)
-
-func main() {
-    // 创建字段掩码
-    mask := xfieldmask.NewWithPaths("name", "age", "address.city")
-    
-    // 检查路径是否被掩码覆盖
-    fmt.Printf("路径 'name' 被覆盖: %v\n", mask.Masked("name"))
-    fmt.Printf("路径 'email' 被覆盖: %v\n", mask.Masked("email"))
-    fmt.Printf("路径 'address.city' 被覆盖: %v\n", mask.Masked("address.city"))
-    
-    // 注意：Filter 和 Prune 方法需要 protobuf 消息对象
-    // 这里仅展示掩码创建和路径检查的用法
-}
-```
-
-### 最佳实践
-
-- 在 API 响应中使用字段掩码控制返回的字段，减少网络传输
-- 使用 `Filter` 只返回客户端需要的字段
-- 使用 `Prune` 移除敏感字段或不必要的字段
-- 支持嵌套字段路径，如 `"user.profile.name"`
+- 用 `Wrap`/`WithMessage` 保留原始错误链，便于 `errors.Is`/`errors.As`/`Cause()` 排查根因
+- 用 `NotFound`、`InvalidInput`、`Internal` 等语义化构造器保持错误信息风格一致
+- `Is*` 系列按错误消息子串判断，适合快速分类；需要严格区分时优先比较预定义 `Err*` 变量
 
 ---
 
@@ -535,6 +435,9 @@ func main() {
 - `MkdirIfNecessary(createDir string) error` - 必要时创建目录
 - `GetCurrentDirectory() string` - 获取当前目录
 - `MakeDirectory(dirs ...string) error` - 创建目录
+- 读写与删除：`ReadFile`、`ReadFileString`、`WriteFile`、`WriteFileString`、`AppendFile`、`AppendFileString`、`CopyFile`、`MoveFile`、`DeleteFile`、`DeleteDir`
+- 查找与临时文件：`Glob`、`Walk`、`ListFiles`、`CreateTempFile`、`CreateTempDir`、`Lock`
+- 元信息与路径：`FileStat`、`IsFile`、`GetFileSize`、`GetExecDir`、`GetWorkDir`、`GetHomeDir`、`GetTempDir`、`Abs`、`GetBase`、`GetDir`、`GetExt`、`Join`、`Rel`、`Split`、`Chmod`、`Chown`
 
 ### 使用示例
 
@@ -608,12 +511,14 @@ func main() {
 - `GoDirect(fn interface{}, args ...interface{})` - 启动带参数的 goroutine
 - `DelayGo(delay time.Duration, fn func())` - 延迟启动 goroutine
 - `SafeGo(fn func(), rec func(error))` - 安全启动 goroutine，带错误处理
+- `IsChanClosed(ch <-chan struct{}) bool` - 判断 channel 是否已关闭
 
 #### 串行执行
 - `Serial(fns ...func()) func()` - 串行执行多个函数
 - `SerialWithError(fns ...func() error) func() error` - 串行执行，带错误处理
 - `SerialUntilError(fns ...func() error) func() error` - 串行执行，遇到错误停止
 - `SerialWhenError(we WhenError) func(fn ...func() error) func() error` - 串行执行，自定义错误处理策略
+- `WhenError` 策略常量：`ReturnWhenError`、`ContinueWhenError`、`PanicWhenError`、`LastErrorWhenError`
 
 #### 并行执行
 - `Parallel(fns ...func()) func()` - 并行执行多个函数
@@ -743,7 +648,10 @@ func main() {
 
 - `MergeStringMap(dest, src map[string]interface{})` - 合并两个 Map
 - `ToMapStringInterface(src map[interface{}]interface{}) map[string]interface{}` - 类型转换
-- `DeepSearchInMap(m map[string]interface{}, paths ...string) map[string]interface{}` - 深度搜索 Map
+- `DeepSearchInMap(m map[string]interface{}, paths ...string) map[string]interface{}` - 深度搜索 Map（顶层浅拷贝，缺失路径只在返回值中创建）
+- 泛型工具：`Keys`/`Values`/`Entries`/`Size`/`Copy`/`Equal`/`Clear`/`GetOrDefault`/`GetOrElse`/`ContainsKey`/`ContainsValue`/`IsEmpty`/`IsNotEmpty`
+- 泛型查询与变换：`Filter`/`Pick`/`Omit`/`MapValues`/`MapKeys`/`GroupBy`/`Reduce`/`ForEach`/`All`/`Any`/`Count`/`KeysSorted`/`KeysSortedFunc`
+- 合并与构造：`Merge`/`MergeInPlace`/`FromSlice`/`FromSliceWithValues`
 
 ### 使用示例
 
@@ -803,7 +711,7 @@ func main() {
     profile := xmap.DeepSearchInMap(data, "user", "profile")
     fmt.Printf("用户配置: %+v\n", profile)
     
-    // 搜索不存在的路径，会自动创建
+    // 搜索不存在的路径，会在返回值中创建（浅拷贝：不保证回写到原始顶层 map）
     address := xmap.DeepSearchInMap(data, "user", "address")
     fmt.Printf("用户地址: %+v\n", address)
 }
@@ -830,9 +738,15 @@ func main() {
 - `GetLocalMainIP() (string, int, error)` - 获取本地主 IP 地址和端口
 - `GetMacAddrs() []string` - 获取所有 MAC 地址
 - `GetIPs() []string` - 获取所有 IP 地址
+- 其他：`GetAddrInfo`、`GetHostByName`、`GetInterfaces`、`GetInterfaceByName`、`IsIPv4`、`IsIPv6`、`IsCIDR`、`IsPrivateIP`、`IsLoopbackIP`、`IsLinkLocalIP`、`IsMACAddress`、`NormalizeIPv6`
 
 #### 地址相关
 - `Address(listener net.Listener) string` - 从监听器获取服务地址
+- `Dial(addr string, timeout time.Duration) error` - 探测地址连通性
+- `Ping(host string, port int) error` - 端口探测
+- `GetAvailablePort() (int, error)`、`GetAvailablePorts(n int) ([]int, error)` - 获取可用端口
+- `IsPortAvailable(host string, port int) bool`、`IsTCPPortOpen(host string, port int) bool`、`IsUDPPortOpen(host string, port int) bool` - 端口检查
+- `LocalListener() net.Listener` - 获取本机监听器
 
 #### URL 相关
 - `ParseURL(raw string) (*URL, error)` - 解析 URL
@@ -841,6 +755,7 @@ func main() {
 - `QueryString(field string, expect string) string` - 获取查询参数字符串值
 - `QueryDuration(field string, expect time.Duration) time.Duration` - 获取查询参数时间间隔值
 - `QueryBool(field string, expect bool) bool` - 获取查询参数布尔值
+- `(*URL).Username()`、`(*URL).Password()`、`(*URL).Query()` - 读取用户名、密码与查询参数
 
 ### 使用示例
 
@@ -912,67 +827,6 @@ func main() {
 - 使用 `QueryDuration` 处理时间间隔参数，简化时间解析逻辑
 - 使用 `QueryBool` 处理布尔参数，避免手动解析
 
----
-
-## xp2c
-
-### 功能说明
-
-`xp2c` 提供了负载均衡工具，实现了 Power of Two Choices (P2C) 算法，包括基础接口和最少负载实现，用于在多个选项中选择负载最低的一个。
-
-### 主要接口
-
-- `P2c` - 负载均衡接口
-  - `Next() (interface{}, func(balancer.DoneInfo))` - 获取下一个选项
-  - `Add(interface{})` - 添加选项
-
-### 实现类
-
-- `leastloaded` - 最少负载实现
-  - `New() P2c` - 创建新的最少负载均衡器
-
-### 使用示例
-
-```go
-package main
-
-import (
-    "fmt"
-    "github.com/weijinwen/jupiter/pkg/util/xp2c"
-    "github.com/weijinwen/jupiter/pkg/util/xp2c/leastloaded"
-)
-
-func main() {
-    // 创建最少负载均衡器
-    balancer := leastloaded.New()
-    
-    // 添加选项
-    balancer.Add("服务器1")
-    balancer.Add("服务器2")
-    balancer.Add("服务器3")
-    
-    // 获取下一个选项
-    for i := 0; i < 5; i++ {
-        server, done := balancer.Next()
-        fmt.Printf("选择服务器: %v\n", server)
-        
-        // 模拟使用服务器
-        // ...
-        
-        // 完成使用，通知负载均衡器
-        done(balancer.DoneInfo{})
-    }
-}
-```
-
-### 最佳实践
-
-- 使用 `xp2c` 实现服务负载均衡，提高系统性能
-- 使用 `leastloaded` 实现最少负载均衡，避免单个服务器过载
-- 在使用完服务器后调用 `done` 函数，更新负载信息
-
----
-
 ## xreflect
 
 ### 功能说明
@@ -1040,7 +894,7 @@ func main() {
 
 - 使用 `In` 方法简化值存在性检查，支持切片、数组和 Map
 - 使用 `Override` 方法更新对象字段，零值不会覆盖原值
-- 注意 `Override` 方法要求参数必须是指针且类型相同
+- `Override` 目前仅校验两个参数均为指针（Kind 为 `reflect.Ptr`），并未校验具体类型；调用方需自行保证两者类型一致，否则可能 panic 或出现错误赋值
 
 ---
 
@@ -1108,8 +962,9 @@ func main() {
 ### 主要方法
 
 #### 字符串转换
-- `ToSnakeCase(str string) string` - 转换为蛇形命名
-- `ToCamelCase(str string) string` - 转换为驼峰命名
+- `ToSnakeCase(str string) string` - 小写后把空格替换为下划线（不识别驼峰边界，`"UserName"` 得到 `"username"`）
+- `ToCamelCase(str string) string` - 去掉空格并将空格后的首字符大写（不处理下划线，`"user_name"` 原样返回）
+- 其他常用：`ToUpper`、`ToLower`、`ToTitle`、`TrimSpace`、`Trim`、`TrimLeft`、`TrimRight`、`Split`、`SplitN`、`Join`、`Replace`、`ReplaceAll`、`Reverse`、`Repeat`、`Contains`、`ContainsAny`、`ContainsRune`、`HasPrefix`、`HasSuffix`、`EqualFold`、`Count`、`Index`、`IndexAny`、`IndexRune`、`LastIndex`、`LastIndexAny`、`PadLeft`、`PadRight`、`Center`、`Truncate`、`Wrap`、`Unwrap`、`WrapIfNotEmpty`、`IsBlank`、`IsNotBlank`、`DefaultIfBlank`、`CallerName`、`FunctionName`、`ObjectName`
 
 #### JSON 处理
 - `Json(obj interface{}) string` - 将对象转换为 JSON 字符串
@@ -1143,12 +998,12 @@ type User struct {
 }
 
 func main() {
-    // 字符串格式转换
-    snakeCase := xstring.ToSnakeCase("UserName")
-    fmt.Printf("蛇形命名: %s\n", snakeCase)
+    // 字符串格式转换（注意：这两个函数只处理大小写与空格，不识别驼峰/下划线边界）
+    snakeCase := xstring.ToSnakeCase("User Name")
+    fmt.Printf("蛇形命名: %s\n", snakeCase) // 输出 user_name
     
-    camelCase := xstring.ToCamelCase("user_name")
-    fmt.Printf("驼峰命名: %s\n", camelCase)
+    camelCase := xstring.ToCamelCase("user name")
+    fmt.Printf("驼峰命名: %s\n", camelCase) // 输出 userName
     
     // JSON 处理
     user := User{
@@ -1224,12 +1079,15 @@ func main() {
 - `HmacMD5(message, key string) string` - 计算 HMAC-MD5
 - `HmacSHA1(message, key string) string` - 计算 HMAC-SHA1
 - `HmacSHA256(message, key string) string` - 计算 HMAC-SHA256
+- `HmacWithHash(hashFunc func() hash.Hash, message, key string) string` - 自定义哈希的 HMAC
 
 #### Base64 编码
 - `Base64Encode(s string) string` - Base64 编码
 - `Base64Decode(s string) (string, error)` - Base64 解码
 - `Base64URLEncode(s string) string` - Base64 URL 编码
 - `Base64URLDecode(s string) (string, error)` - Base64 URL 解码
+- `Base64RawURLEncode(s string) string`、`Base64RawURLDecode(s string) (string, error)` - 无填充 URL-safe Base64
+- 简单变换：`Reverse`、`Caesar`、`ROT13`、`XOR`
 
 #### AES 加密
 - `AESEncrypt(key, plaintext string) (string, error)` - AES-CBC 加密
@@ -1241,6 +1099,7 @@ func main() {
 - `GenerateRSAKeyPair(bits int) (*rsa.PrivateKey, *rsa.PublicKey, error)` - 生成 RSA 密钥对
 - `RSAEncrypt(pub *rsa.PublicKey, plaintext string) (string, error)` - RSA 加密
 - `RSADecrypt(priv *rsa.PrivateKey, ciphertext string) (string, error)` - RSA 解密
+- `RSAPEMToPrivateKey`、`RSAPEMToPublicKey`、`RSAPrivateKeyToPEM`、`RSAPublicKeyToPEM` - PEM 与 RSA 密钥互转
 
 #### 随机数生成
 - `GenerateRandomString(length int) string` - 生成随机字符串
@@ -1311,11 +1170,17 @@ func main() {
 #### 数学函数
 - `Pow[T](x, y T) float64` - 幂运算
 - `Sqrt[T](x T) float64` - 平方根
+- `Cbrt[T](x T) float64` - 立方根
 - `Log[T](x T) float64` - 自然对数
+- `Log2[T](x T) float64`、`Log10[T](x T) float64` - 以 2/10 为底的对数
 - `Exp[T](x T) float64` - 指数函数
 - `Ceil[T](x T) float64` - 向上取整
 - `Floor[T](x T) float64` - 向下取整
 - `Round[T](x T) float64` - 四舍五入
+- `Trunc[T](x T) float64` - 截断小数
+- `Sign[T](x T) int` - 符号（-1/0/1）
+- `Lerp[T](a, b, t T) float64` - 线性插值
+- `IsFinite`/`IsInf`/`IsNaN`/`IsOdd` - 数值判断辅助
 
 #### 数论函数
 - `GCD[T](a, b T) T` - 最大公约数
@@ -1323,7 +1188,10 @@ func main() {
 - `Factorial[T](n T) uint64` - 阶乘
 - `Fibonacci[T](n T) uint64` - 斐波那契数
 - `IsPrime[T](n T) bool` - 素数判断
-- `IsEven[T](n T) bool` - 偶数判断
+- `IsEven[T](n T) bool`、`IsOdd[T](n T) bool` - 偶数/奇数判断
+- `Digits[T](n T) []T`、`ReverseDigits[T](n T) T`、`IsPalindrome[T](n T) bool` - 数位处理
+- `Factors[T](n T) []T` - 求因子
+- `Map[T](slice []T, fn func(T) T) []T` - 对切片逐元素求值
 
 ### 使用示例
 
@@ -1371,9 +1239,13 @@ func main() {
 - `Int() int` - 非负随机整数
 - `Intn(n int) int` - [0, n) 范围内的随机整数
 - `IntRange(min, max int) int` - [min, max] 范围内的随机整数
+- `Int64() int64`、`Int64n(n int64) int64`、`Int64Range(min, max int64) int64` - int64 随机数
 - `Float64() float64` - [0.0, 1.0) 范围内的随机浮点数
 - `Float64Range(min, max float64) float64` - [min, max) 范围内的随机浮点数
 - `Bool() bool` - 随机布尔值
+- `Chance(probability float64) bool` - 按概率返回 true
+- `Duration(min, max time.Duration) time.Duration`、`Time(min, max time.Time) time.Time` - 随机时长/时间
+- 字符集常量：`Digits`、`LowercaseLetters`、`UppercaseLetters`、`Letters`、`Alphanumeric`、`AllChars`、`SpecialChars`
 
 #### 随机字符串
 - `String(length int) string` - 随机字母字符串
@@ -1381,7 +1253,9 @@ func main() {
 - `NumericString(length int) string` - 随机数字字符串
 - `Password(length int) string` - 随机密码字符串（含特殊字符）
 - `Hex(length int) string` - 随机十六进制字符串
-- `UUID() string` - UUID v4 字符串
+- `UUID() string`、`UUIDv4() string` - UUID v4 字符串
+- `ShortID(length int) string` - 短 ID
+- `StringWithChars(length int, chars string) string` - 指定字符集随机字符串
 
 #### 切片操作
 - `Pick[T any](slice []T) T` - 随机选择一个元素
@@ -1449,6 +1323,7 @@ func main() {
 - `Map[T any, R any](slice []T, transform func(T) R) []R` - 映射转换
 - `FlatMap[T any, R any](slice []T, transform func(T) []R) []R` - 扁平映射
 - `Filter[T any](slice []T, predicate func(T) bool) []T` - 过滤
+- `ForEach[T any](slice []T, fn func(T))`、`ForEachIndex[T any](slice []T, fn func(int, T))` - 遍历
 - `Reduce[T any, R any](slice []T, initial R, reducer func(R, T) R) R` - 归约
 
 #### 聚合操作
@@ -1609,6 +1484,7 @@ func main() {
 - `Now() time.Time` - 当前时间
 - `NowUnix() int64` - 当前 Unix 时间戳（秒）
 - `NowUnixMilli() int64` - 当前 Unix 时间戳（毫秒）
+- `NowUnixMicro() int64` - 当前 Unix 时间戳（微秒）
 - `Today() time.Time` - 今天零点
 - `Tomorrow() time.Time` - 明天零点
 - `Yesterday() time.Time` - 昨天零点
@@ -1617,6 +1493,7 @@ func main() {
 - `Format(t time.Time, layout string) string` - 格式化时间
 - `FormatNow(layout string) string` - 格式化当前时间
 - `Parse(layout, value string) (time.Time, error)` - 解析时间字符串
+- `ParseInLocation(layout, value string, loc *time.Location) (time.Time, error)` - 按指定时区解析
 - `MustParse(layout, value string) time.Time` - 解析时间字符串（出错 panic）
 
 #### 时间戳转换
@@ -1627,7 +1504,10 @@ func main() {
 
 #### 时间计算
 - `Duration(start, end time.Time) time.Duration` - 计算时间间隔
+- `Elapsed(start time.Time) time.Duration` - 计算从 start 到当前的耗时
 - `Age(birthday time.Time) int` - 计算年龄
+- `DaysInMonth(year int, month time.Month) int` - 某月天数
+- `Sleep(d time.Duration)`、`SleepSeconds(seconds int)` - 休眠
 
 #### 时间区间
 - `StartOfDay(t time.Time) time.Time` - 一天开始
@@ -1695,7 +1575,7 @@ func main() {
 
 Jupiter 框架的 `pkg/util` 目录提供了丰富的工具包，涵盖了开发中常见的各种需求：
 
-1. **基础工具**：`xattr`、`xcast`、`xstring` 等提供了基础数据类型操作
+1. **基础工具**：`xcast`、`xstring`、`xslice` 等提供了基础数据类型操作
 2. **数学和加密**：`xmath`、`xcrypto`、`xrand` 等提供了数学运算和加密解密能力
 3. **数据处理**：`xslice`、`xmap`、`xstruct` 等提供了泛型数据处理能力
 4. **并发控制**：`xgo`、`xcycle` 等提供了强大的并发管理能力
@@ -1703,7 +1583,6 @@ Jupiter 框架的 `pkg/util` 目录提供了丰富的工具包，涵盖了开发
 6. **网络和文件**：`xnet`、`xfile` 等简化了网络和文件操作
 7. **时间处理**：`xtime` 提供了丰富的时间处理功能
 8. **调试辅助**：`xdebug` 提供了丰富的调试工具
-9. **高级功能**：`xfieldmask`、`xp2c` 等提供了专业领域的解决方案
 
 合理使用这些工具包可以大大提高开发效率，减少重复代码，提高代码质量和可维护性。在实际开发中，建议根据具体需求选择合适的工具包，并遵循最佳实践，以充分发挥这些工具包的优势。
 

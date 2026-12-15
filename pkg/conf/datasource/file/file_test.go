@@ -1,0 +1,95 @@
+package file
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+func TestNewDataSourceAndReadConfig(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	content := "name = \"jupiter\"\n"
+	require.NoError(t, os.WriteFile(path, []byte(content), 0o644))
+
+	ds := NewDataSource(path, false)
+	require.NotNil(t, ds)
+	assert.Equal(t, dir, ds.dir)
+	assert.False(t, ds.enableWatch)
+	assert.Nil(t, ds.IsConfigChanged())
+
+	got, err := ds.ReadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, content, string(got))
+}
+
+func TestReadConfigMissingFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "missing.toml")
+	ds := NewDataSource(path, false)
+
+	got, err := ds.ReadConfig()
+	require.Error(t, err)
+	assert.Nil(t, got)
+	assert.Contains(t, err.Error(), "no such file")
+}
+
+func TestNewDataSourceResolvesRelativePath(t *testing.T) {
+	dir := t.TempDir()
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte("a = 1"), 0o644))
+	t.Chdir(dir)
+
+	ds := NewDataSource("config.toml", false)
+	assert.True(t, filepath.IsAbs(ds.path))
+	assert.Equal(t, dir, ds.dir)
+
+	got, err := ds.ReadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "a = 1", string(got))
+}
+
+func TestWatchTriggersChanged(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("a = 1"), 0o644))
+
+	ds := NewDataSource(path, true)
+	require.NotNil(t, ds.IsConfigChanged())
+	// 等待 watch goroutine 完成 watcher 注册。
+	time.Sleep(200 * time.Millisecond)
+
+	require.NoError(t, os.WriteFile(path, []byte("a = 2"), 0o644))
+
+	select {
+	case <-ds.IsConfigChanged():
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout waiting for config change event")
+	}
+
+	got, err := ds.ReadConfig()
+	require.NoError(t, err)
+	assert.Equal(t, "a = 2", string(got))
+
+	require.NoError(t, ds.Close())
+	_, ok := <-ds.IsConfigChanged()
+	assert.False(t, ok)
+}
+
+func TestWatchIgnoresOtherFiles(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.toml")
+	require.NoError(t, os.WriteFile(path, []byte("a = 1"), 0o644))
+
+	ds := NewDataSource(path, true)
+	time.Sleep(200 * time.Millisecond)
+
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "other.txt"), []byte("ignore"), 0o644))
+	select {
+	case <-ds.IsConfigChanged():
+		t.Fatal("unexpected change event for unrelated file")
+	case <-time.After(300 * time.Millisecond):
+	}
+}

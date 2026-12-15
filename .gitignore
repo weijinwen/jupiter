@@ -71,8 +71,6 @@ CLAUDE.md
 # log
 *.log
 
-go.sum
-
 # coverage file
 coverage.html
 

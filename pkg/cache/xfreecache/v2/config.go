@@ -2,12 +2,12 @@ package xfreecache
 
 import (
 	"fmt"
-	"sync"
 	"time"
 
 	"github.com/coocood/freecache"
 	"github.com/weijinwen/jupiter/pkg/cache"
 	cfg "github.com/weijinwen/jupiter/pkg/conf"
+	"github.com/weijinwen/jupiter/pkg/core/constant"
 	"github.com/weijinwen/jupiter/pkg/xlog"
 	"go.uber.org/zap"
 )
@@ -18,11 +18,6 @@ type Config struct {
 	DisableMetric bool             `json:"disableMetric" toml:"disableMetric"` // metric上报 false 开启  ture 关闭【选填，默认开启】
 	Name          string           `json:"-" toml:"-"`                         // 本地缓存名称，用于日志标识&metric上报【选填】
 }
-
-var (
-	innerCache *freecache.Cache
-	once       sync.Once
-)
 
 // DefaultConfig 返回默认配置
 func DefaultConfig() *Config {
@@ -36,7 +31,7 @@ func DefaultConfig() *Config {
 // StdConfig 返回标准配置
 func StdConfig(name string) *Config {
 	config := DefaultConfig()
-	key := "jupiter.cache." + name
+	key := constant.ConfigKey("cache." + name)
 	if err := cfg.UnmarshalKey(key, &config, cfg.TagName("toml")); err != nil {
 		xlog.Jupiter().Warn("localCache StdConfig unmarshal config",
 			zap.Error(err), zap.Any("key", key))
@@ -62,17 +57,14 @@ func New[K comparable, V any](c *Config) (localCache *cache.Cache[K, V]) {
 	}
 	if c.Cache == nil {
 		// 初始化缓存实例
-		once.Do(func() {
-			size, err := ParseSize(cfg.GetString("jupiter.cache.size"))
-			if err != nil {
-				xlog.Jupiter().Warn("localCache StdConfig ParseSize err", zap.Error(err))
-			}
-			if size < 512*KB || size > 8*GB {
-				size = 256 * MB
-			}
-			innerCache = freecache.NewCache(int(size))
-		})
-		c.Cache = innerCache
+		size, err := ParseSize(cfg.GetString(constant.ConfigKey("cache.size")))
+		if err != nil {
+			xlog.Jupiter().Warn("localCache StdConfig ParseSize err", zap.Error(err))
+		}
+		if size < 512*KB || size > 8*GB {
+			size = 256 * MB
+		}
+		c.Cache = freecache.NewCache(int(size))
 	}
 
 	return &cache.Cache[K, V]{

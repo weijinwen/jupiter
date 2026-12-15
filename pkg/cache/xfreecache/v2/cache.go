@@ -2,7 +2,6 @@ package xfreecache
 
 import (
 	"fmt"
-	"reflect"
 
 	"github.com/samber/lo"
 	"github.com/weijinwen/jupiter/pkg/xlog"
@@ -10,7 +9,6 @@ import (
 )
 
 func (l *localStorage[K, V]) GetCacheMapOrigin(key string, ids []K) (v map[K]V, idsNone []K) {
-	var zero V
 	v = make(map[K]V)
 	idsNone = make([]K, 0, len(ids))
 
@@ -26,9 +24,7 @@ func (l *localStorage[K, V]) GetCacheMapOrigin(key string, ids []K) (v map[K]V, 
 			if innerErr != nil {
 				xlog.Jupiter().Error("cache unmarshalWithPool", zap.String("key", key), zap.Error(innerErr))
 			} else {
-				if !reflect.DeepEqual(value, zero) {
-					v[id] = value
-				}
+				v[id] = value
 			}
 		}
 		if innerErr != nil {

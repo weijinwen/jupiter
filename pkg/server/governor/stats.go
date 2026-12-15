@@ -16,6 +16,7 @@ package governor
 
 import (
 	"runtime"
+	"sync"
 	"time"
 
 	"github.com/shirou/gopsutil/v3/cpu"
@@ -63,6 +64,28 @@ var startTime time.Time
 
 func init() {
 	startTime = time.Now()
+}
+
+const statsCacheTTL = time.Second
+
+var statsCache struct {
+	mu    sync.Mutex
+	at    time.Time
+	stats *SystemStats
+}
+
+// collectStatsCached 缓存 1 秒内的采样结果，避免重复请求阻塞在 CPU 采样。
+func collectStatsCached() *SystemStats {
+	statsCache.mu.Lock()
+	defer statsCache.mu.Unlock()
+
+	if statsCache.stats != nil && time.Since(statsCache.at) < statsCacheTTL {
+		return statsCache.stats
+	}
+	stats := collectStats()
+	statsCache.stats = stats
+	statsCache.at = time.Now()
+	return stats
 }
 
 // collectStats 采集系统运行时监控信息。
