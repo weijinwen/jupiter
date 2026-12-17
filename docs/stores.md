@@ -50,7 +50,71 @@ for _, user := range users {
 
 ### 版本化迁移
 
-`AutoMigrate` 只负责结构同步，不记录版本。需要版本化、回滚和迁移记录时，推荐使用 [`gormigrate`](https://github.com/go-gormigrate/gormigrate)，直接传入 `pkg/store/gorm` 返回的 `*gorm.DB`：
+`AutoMigrate` 只负责结构同步，不记录版本。Jupiter 在 `pkg/store/gorm` 内置了基于 `gormigrate` 的迁移注册与统一命令，已执行的迁移会记录在 `migrations` 表（默认表名 `migrations`、列名 `id`），再次执行会自动跳过：
+
+```go
+package main
+
+import (
+    "github.com/go-gormigrate/gormigrate/v2"
+    "github.com/weijinwen/jupiter"
+    "github.com/weijinwen/jupiter/pkg/store/gorm"
+    "gorm.io/gorm"
+)
+
+func main() {
+    app, err := jupiter.New()
+    if err != nil {
+        panic(err)
+    }
+
+    // 按配置名注册迁移，name 对应 [jupiter.database.<name>]
+    gorm.AddMigrations("mysql",
+        &gormigrate.Migration{
+            ID: "2026121701",
+            Migrate: func(tx *gorm.DB) error {
+                return tx.AutoMigrate(&User{})
+            },
+            Rollback: func(tx *gorm.DB) error {
+                return tx.Migrator().DropTable(&User{})
+            },
+        },
+    )
+
+    // 统一入口：app serve / app migrate / app migrate:status / app run <task>
+    if err := app.Run(); err != nil {
+        panic(err)
+    }
+}
+```
+
+统一命令（子命令入口）：
+
+```bash
+# 启动服务（不会自动执行迁移，部署时先执行 migrate）
+./app --config=config.toml serve
+
+# 执行所有未迁移的迁移（已迁移的自动跳过）
+./app --config=config.toml migrate
+
+# 查看迁移状态：applied / pending
+./app --config=config.toml migrate:status
+
+# 执行自定义 worker 任务
+./app --config=config.toml run send-email
+
+# 兼容旧写法
+./app --config=config.toml --cmd=send-email
+```
+
+相关 API：
+
+- `gorm.AddMigration(name string, m *gormigrate.Migration)` / `gorm.AddMigrations(name string, ms ...*gormigrate.Migration)`：按数据库配置名注册迁移，按注册顺序执行。
+- `gorm.Migrate(ctx)`：执行所有已注册数据库中尚未执行的迁移。
+- `gorm.MigrationStatusAll()`：返回各数据库迁移状态列表。
+- `gorm.PrintMigrationStatus()`：以文本形式打印迁移状态（`migrate:status` 命令使用）。
+
+也可以直接使用 `gormigrate` 手动控制：
 
 ```go
 import "github.com/go-gormigrate/gormigrate/v2"

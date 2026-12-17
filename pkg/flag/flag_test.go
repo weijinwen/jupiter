@@ -337,3 +337,44 @@ func TestPackageLevelFlagRegistrationAndParse(t *testing.T) {
 	assert.Equal(t, "env-value", String("pkg-env"))
 	assert.Equal(t, int64(5), Int("pkg-int"))
 }
+
+func TestSubcommandParsing(t *testing.T) {
+	t.Run("subcommand before flags", func(t *testing.T) {
+		withArgs(t, "app", "migrate", "--config=config.toml")
+		fs := newTestFlagSet()
+		fs.Register(&StringFlag{Name: "config", Default: ""})
+		require.NoError(t, fs.Parse())
+		assert.Equal(t, "migrate", fs.Subcommand())
+		assert.Empty(t, fs.SubcommandArgs())
+		assert.Equal(t, "config.toml", fs.String("config"))
+	})
+
+	t.Run("subcommand after flags", func(t *testing.T) {
+		withArgs(t, "app", "--config=config.toml", "run", "seed-user", "--cmd-timeout=5m")
+		fs := newTestFlagSet()
+		fs.Register(&StringFlag{Name: "config", Default: ""}, &StringFlag{Name: "cmd-timeout", Default: "30m"})
+		require.NoError(t, fs.Parse())
+		assert.Equal(t, "run", fs.Subcommand())
+		assert.Equal(t, []string{"seed-user"}, fs.SubcommandArgs())
+		assert.Equal(t, "config.toml", fs.String("config"))
+		assert.Equal(t, "5m", fs.String("cmd-timeout"))
+	})
+
+	t.Run("flag with separate value before subcommand", func(t *testing.T) {
+		withArgs(t, "app", "--config", "config.toml", "migrate")
+		fs := newTestFlagSet()
+		fs.Register(&StringFlag{Name: "config", Default: ""})
+		require.NoError(t, fs.Parse())
+		assert.Equal(t, "migrate", fs.Subcommand())
+		assert.Equal(t, "config.toml", fs.String("config"))
+	})
+
+	t.Run("no subcommand", func(t *testing.T) {
+		withArgs(t, "app", "--config=config.toml")
+		fs := newTestFlagSet()
+		fs.Register(&StringFlag{Name: "config", Default: ""})
+		require.NoError(t, fs.Parse())
+		assert.Equal(t, "", fs.Subcommand())
+		assert.Empty(t, fs.SubcommandArgs())
+	})
+}

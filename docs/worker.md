@@ -81,16 +81,37 @@ worker.Register(&DataSyncCommand{
 
 ### 3. 命令行执行
 
+支持子命令入口，同时兼容旧版 `--cmd=`：
+
 ```bash
-# 执行命令（默认30分钟超时，需通过 --config 加载配置以触发 OnLoaded 注册执行钩子）
+# 启动服务（不执行命令）
+go run main.go --config=config.toml serve
+
+# 执行指定任务（对应 worker 命令名）
+go run main.go --config=config.toml run send-email
+
+# 数据库迁移（pkg/store/gorm 内置命令）
+go run main.go --config=config.toml migrate
+go run main.go --config=config.toml migrate:status
+
+# 兼容旧写法
 go run main.go --config=config.toml --cmd=send-email
 
 # 指定超时时间
-go run main.go --config=config.toml --cmd=send-email --cmd-timeout=5m
+go run main.go --config=config.toml run send-email --cmd-timeout=5m
 
 # 支持的格式：ns, us, ms, s, m, h
-go run main.go --config=config.toml --cmd=send-email --cmd-timeout=300s
+go run main.go --config=config.toml run send-email --cmd-timeout=300s
 ```
+
+子命令解析规则：
+
+- 命令行第一个非 flag 参数视为子命令，紧随其后的连续非 flag 参数为子命令参数（如 `run send-email`）。
+- `serve`：忽略命令执行，正常启动应用（等价于不传子命令）。
+- `run <task>`：执行名为 `<task>` 的 worker 命令；缺少任务名时报错退出。
+- 其他子命令（如 `migrate`、`migrate:status`）：直接作为 worker 命令名执行。
+- 子命令优先于 `--cmd`；未传子命令时沿用 `--cmd`。
+- 子命令可以写在 flag 之前或之后（如 `./app migrate --config=config.toml` 与 `./app --config=config.toml migrate` 等价）。
 
 说明：命令执行钩子注册在 `conf.OnLoaded` 回调中，因此需要通过 `--config=...` 触发配置加载（或手动调用 `conf.LoadFromReader`/`conf.LoadFromDataSource` 触发 `OnLoaded`），否则只传 `--cmd` 不会执行命令。
 
@@ -182,7 +203,7 @@ err := worker.Execute(context.Background(), "send-email")
 
 | 参数 | 说明 | 默认值 |
 |------|------|--------|
-| `--cmd` | 要执行的命令名称 | 空字符串（不指定时不执行命令） |
+| `--cmd` | 要执行的命令名称（兼容旧写法，子命令优先） | 空字符串（不指定时不执行命令） |
 | `--cmd-timeout` | 命令执行超时时间 | 30m |
 
 ### 示例配置

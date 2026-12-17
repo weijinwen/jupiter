@@ -16,6 +16,7 @@ package worker
 
 import (
 	"context"
+	"errors"
 	"os"
 	"time"
 
@@ -43,9 +44,13 @@ func init() {
 	// 配置加载完成后，注册到 Stage_BeforeRun 阶段执行命令
 	// 这样可以确保所有 worker 都已在初始化阶段注册完毕
 	conf.OnLoaded(func(c *conf.Configuration) {
-		// 先从 flag 获取命令参数，如果没有提供命令则跳过
-		cmd := flag.String("cmd")
-		if cmd == "" {
+		// 解析命令：子命令优先，兼容旧版 --cmd
+		cmd, ok, err := resolveCommand()
+		if err != nil {
+			xlog.Jupiter().Error("resolve command failed", zap.Error(err))
+			os.Exit(1)
+		}
+		if !ok {
 			xlog.Jupiter().Debug("no command provided, skipping execution")
 			return
 		}
@@ -81,4 +86,32 @@ func init() {
 			os.Exit(0)
 		})
 	})
+}
+
+// resolveCommand 将命令行子命令映射为 worker 命令名。
+// 支持：serve（启动服务，不执行命令）、run <task>（执行指定任务）、
+// migrate、migrate:status 以及旧版 --cmd=xxx。
+func resolveCommand() (string, bool, error) {
+	return resolveCommandFrom(flag.Subcommand(), flag.SubcommandArgs(), flag.String("cmd"))
+}
+
+func resolveCommandFrom(sub string, subArgs []string, legacyCmd string) (string, bool, error) {
+	if sub != "" {
+		switch sub {
+		case "serve":
+			return "", false, nil
+		case "run":
+			if len(subArgs) == 0 {
+				return "", false, errors.New("run subcommand requires task name, e.g. app run <task>")
+			}
+			return subArgs[0], true, nil
+		default:
+			return sub, true, nil
+		}
+	}
+
+	if legacyCmd == "" {
+		return "", false, nil
+	}
+	return legacyCmd, true, nil
 }

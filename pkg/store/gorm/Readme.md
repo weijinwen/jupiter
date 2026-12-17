@@ -184,7 +184,29 @@ func main() {
 
 ## 版本化迁移
 
-`AutoMigrate` 不记录迁移版本；需要版本顺序、回滚与迁移记录时，推荐使用 `gormigrate`：
+`AutoMigrate` 不记录迁移版本；需要版本顺序、回滚与迁移记录时，推荐使用内置的迁移注册与统一命令（基于 `gormigrate`）：
+
+```go
+// 在 main 中按数据库配置名注册迁移（对应 [jupiter.database.<name>]）
+gorm.AddMigration("mysql_example", &gormigrate.Migration{
+  ID: "2026121701",
+  Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&Product{}) },
+  Rollback: func(tx *gorm.DB) error { return tx.Migrator().DropTable(&Product{}) },
+})
+```
+
+统一命令入口：
+
+```bash
+./app --config=config.toml serve            # 启动服务
+./app --config=config.toml migrate          # 执行未迁移的迁移
+./app --config=config.toml migrate:status   # 查看 applied / pending
+./app --config=config.toml run <task>       # 执行自定义 worker 任务
+```
+
+迁移记录默认保存在 `migrations` 表，已迁移的 ID 会自动跳过。
+
+也可以直接使用 `gormigrate` 手动控制：
 
 ```go
 import "github.com/go-gormigrate/gormigrate/v2"

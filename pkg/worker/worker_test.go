@@ -194,3 +194,36 @@ func TestChainWithStop(t *testing.T) {
 	assert.Contains(t, err.Error(), "chain failed at second")
 	assert.Empty(t, order)
 }
+
+func TestResolveCommandFrom(t *testing.T) {
+	tests := []struct {
+		name     string
+		sub      string
+		subArgs  []string
+		legacy   string
+		wantCmd  string
+		wantOK   bool
+		wantErr  bool
+	}{
+		{name: "serve", sub: "serve", wantOK: false},
+		{name: "run task", sub: "run", subArgs: []string{"seed-user"}, wantCmd: "seed-user", wantOK: true},
+		{name: "run without task", sub: "run", wantErr: true},
+		{name: "migrate", sub: "migrate", wantCmd: "migrate", wantOK: true},
+		{name: "migrate status", sub: "migrate:status", wantCmd: "migrate:status", wantOK: true},
+		{name: "legacy cmd", legacy: "cleanup", wantCmd: "cleanup", wantOK: true},
+		{name: "no command", wantOK: false},
+		{name: "subcommand wins over legacy", sub: "migrate", legacy: "cleanup", wantCmd: "migrate", wantOK: true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			cmd, ok, err := resolveCommandFrom(tt.sub, tt.subArgs, tt.legacy)
+			if tt.wantErr {
+				require.Error(t, err)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.wantOK, ok)
+			assert.Equal(t, tt.wantCmd, cmd)
+		})
+	}
+}

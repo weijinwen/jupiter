@@ -76,6 +76,19 @@ config := flag.String("config")
 watch := flag.Bool("watch")
 ```
 
+### 子命令解析
+
+`flag.Parse()` 会识别命令行第一个非 flag 参数作为子命令，其后的连续非 flag 参数作为子命令参数：
+
+```go
+flag.Parse()
+
+sub := flag.Subcommand()      // 如 "serve"、"migrate"、"run"
+args := flag.SubcommandArgs() // 如 ["send-email"]
+```
+
+子命令可写在 flag 之前或之后；`--config config.toml` 这类带值 flag 的值不会被误判为子命令。
+
 ## 参数类型
 
 ### StringFlag（字符串参数）
