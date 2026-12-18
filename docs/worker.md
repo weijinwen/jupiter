@@ -91,8 +91,8 @@ go run main.go --config=config.toml serve
 go run main.go --config=config.toml run send-email
 
 # 数据库迁移（pkg/store/gorm 内置命令）
-go run main.go --config=config.toml migrate
-go run main.go --config=config.toml migrate:status
+go run main.go --config=config.toml migration:run
+go run main.go --config=config.toml migration:status
 
 # 兼容旧写法
 go run main.go --config=config.toml --cmd=send-email
@@ -109,9 +109,9 @@ go run main.go --config=config.toml run send-email --cmd-timeout=300s
 - 命令行第一个非 flag 参数视为子命令，紧随其后的连续非 flag 参数为子命令参数（如 `run send-email`）。
 - `serve`：忽略命令执行，正常启动应用（等价于不传子命令）。
 - `run <task>`：执行名为 `<task>` 的 worker 命令；缺少任务名时报错退出。
-- 其他子命令（如 `migrate`、`migrate:status`）：直接作为 worker 命令名执行。
+- 其他子命令（如 `migration:run`、`migration:status`）：直接作为 worker 命令名执行。
 - 子命令优先于 `--cmd`；未传子命令时沿用 `--cmd`。
-- 子命令可以写在 flag 之前或之后（如 `./app migrate --config=config.toml` 与 `./app --config=config.toml migrate` 等价）。
+- 子命令可以写在 flag 之前或之后（如 `./app migration:run --config=config.toml` 与 `./app --config=config.toml migration:run` 等价）。
 
 说明：命令执行钩子注册在 `conf.OnLoaded` 回调中，因此需要通过 `--config=...` 触发配置加载（或手动调用 `conf.LoadFromReader`/`conf.LoadFromDataSource` 触发 `OnLoaded`），否则只传 `--cmd` 不会执行命令。
 

@@ -90,7 +90,7 @@ func init() {
 
 // resolveCommand 将命令行子命令映射为 worker 命令名。
 // 支持：serve（启动服务，不执行命令）、run <task>（执行指定任务）、
-// migrate、migrate:status 以及旧版 --cmd=xxx。
+// migration:run、migration:status 以及旧版 --cmd=xxx。
 func resolveCommand() (string, bool, error) {
 	return resolveCommandFrom(flag.Subcommand(), flag.SubcommandArgs(), flag.String("cmd"))
 }

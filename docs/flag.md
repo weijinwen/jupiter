@@ -83,7 +83,7 @@ watch := flag.Bool("watch")
 ```go
 flag.Parse()
 
-sub := flag.Subcommand()      // 如 "serve"、"migrate"、"run"
+sub := flag.Subcommand()      // 如 "serve"、"migration:run"、"run"
 args := flag.SubcommandArgs() // 如 ["send-email"]
 ```
 

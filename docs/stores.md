@@ -50,16 +50,16 @@ for _, user := range users {
 
 ### 版本化迁移
 
-`AutoMigrate` 只负责结构同步，不记录版本。Jupiter 在 `pkg/store/gorm` 内置了基于 `gormigrate` 的迁移注册与统一命令，已执行的迁移会记录在 `migrations` 表（默认表名 `migrations`、列名 `id`），再次执行会自动跳过：
+`AutoMigrate` 只负责结构同步，不记录版本。Jupiter 在 `pkg/store/gorm` 内置了基于 [pressly/goose](https://github.com/pressly/goose) 的 SQL 文件迁移与统一命令。迁移文件按 goose 规范命名为 `<版本号>_<描述>.sql`（如 `202612170001_init.sql`），已执行版本记录在 `goose_db_version` 表，再次执行会自动跳过：
 
 ```go
 package main
 
 import (
-    "github.com/go-gormigrate/gormigrate/v2"
+    "os"
+
     "github.com/weijinwen/jupiter"
     "github.com/weijinwen/jupiter/pkg/store/gorm"
-    "gorm.io/gorm"
 )
 
 func main() {
@@ -68,37 +68,42 @@ func main() {
         panic(err)
     }
 
-    // 按配置名注册迁移，name 对应 [jupiter.database.<name>]
-    gorm.AddMigrations("mysql",
-        &gormigrate.Migration{
-            ID: "2026121701",
-            Migrate: func(tx *gorm.DB) error {
-                return tx.AutoMigrate(&User{})
-            },
-            Rollback: func(tx *gorm.DB) error {
-                return tx.Migrator().DropTable(&User{})
-            },
-        },
-    )
+    // 按配置名注册 SQL 迁移目录，name 对应 [jupiter.database.<name>]
+    // 也可以使用 embed.FS 配合 fs.Sub 读取内嵌的迁移文件
+    gorm.AddSQLMigrations("mysql", os.DirFS("database"))
 
-    // 统一入口：app serve / app migrate / app migrate:status / app run <task>
+    // 统一入口：app serve / app migration:run / app migration:status / app run <task>
     if err := app.Run(); err != nil {
         panic(err)
     }
 }
 ```
 
+SQL 迁移文件示例（`database/202612170001_init.sql`）：
+
+```sql
+-- +goose Up
+CREATE TABLE IF NOT EXISTS `users` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `name` varchar(50) NOT NULL DEFAULT '',
+  PRIMARY KEY (`id`)
+);
+
+-- +goose Down
+DROP TABLE `users`;
+```
+
 统一命令（子命令入口）：
 
 ```bash
-# 启动服务（不会自动执行迁移，部署时先执行 migrate）
+# 启动服务（不会自动执行迁移，部署时先执行 migration:run）
 ./app --config=config.toml serve
 
-# 执行所有未迁移的迁移（已迁移的自动跳过）
-./app --config=config.toml migrate
+# 执行所有未执行的 SQL 迁移文件（已执行的自动跳过）
+./app --config=config.toml migration:run
 
 # 查看迁移状态：applied / pending
-./app --config=config.toml migrate:status
+./app --config=config.toml migration:status
 
 # 执行自定义 worker 任务
 ./app --config=config.toml run send-email
@@ -109,46 +114,18 @@ func main() {
 
 相关 API：
 
-- `gorm.AddMigration(name string, m *gormigrate.Migration)` / `gorm.AddMigrations(name string, ms ...*gormigrate.Migration)`：按数据库配置名注册迁移，按注册顺序执行。
-- `gorm.Migrate(ctx)`：执行所有已注册数据库中尚未执行的迁移。
-- `gorm.MigrationStatusAll()`：返回各数据库迁移状态列表。
-- `gorm.PrintMigrationStatus()`：以文本形式打印迁移状态（`migrate:status` 命令使用）。
-
-也可以直接使用 `gormigrate` 手动控制：
-
-```go
-import "github.com/go-gormigrate/gormigrate/v2"
-
-db := gorm.StdConfig("mysql").MustSingleton()
-
-migrations := []*gormigrate.Migration{
-    {
-        ID: "2026121601",
-        Migrate: func(tx *gorm.DB) error {
-            return tx.AutoMigrate(&User{})
-        },
-        Rollback: func(tx *gorm.DB) error {
-            return tx.Migrator().DropTable(&User{})
-        },
-    },
-}
-
-m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
-if err := m.Migrate(); err != nil {
-    panic(err)
-}
-// 回滚最近一条已应用的迁移
-if err := m.RollbackLast(); err != nil {
-    panic(err)
-}
-```
+- `gorm.AddSQLMigrations(name string, fsys fs.FS)`：按数据库配置名注册 SQL 迁移文件系统（`os.DirFS`、`embed.FS` + `fs.Sub` 均可）。
+- `gorm.RunSQLMigrations(ctx)`：执行所有已注册数据库中尚未执行的迁移（`migration:run` 命令使用）。
+- `gorm.SQLMigrationStatusAll(ctx)`：返回各数据库的 SQL 迁移状态列表。
+- `gorm.PrintSQLMigrationStatus(ctx)`：以文本形式打印迁移状态（`migration:status` 命令使用）。
 
 说明：
 
-- 迁移按切片顺序执行，已应用的 ID 会自动跳过；`ID` 在迁移列表内必须唯一。
-- 迁移记录默认写入 `migrations` 表（`id` 列），可通过自定义 `gormigrate.Options` 修改表名/列名，并支持 `UseTransaction`、`ValidateUnknownMigrations` 等选项。
-- 可在新库首次启动时使用 `m.InitSchema(func(tx *gorm.DB) error { ... })` 一次性建好全部表并直接标记所有迁移已执行。
-- 也支持 `MigrateTo(id)`、`RollbackLast()`、`RollbackTo(id)` 等按版本点操作。
+- 迁移文件按版本号升序执行，已执行的版本会自动跳过；同一版本号在文件系统内必须唯一。
+- 文件内可包含多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`-- +goose StatementBegin/StatementEnd` 等注解。
+- 默认每次迁移在事务中执行；MySQL DDL 会隐式提交，建议 SQL 写法保持可重试（如 `IF NOT EXISTS`）。
+- MySQL 方言会自动启用 goose 表锁（`goose_lock` 表）防止并发迁移；PostgreSQL / SQLite 默认不启用锁。
+- 支持 `mysql`、`postgres`、`sqlite` 三种 GORM 方言。
 
 ### 配置选项
 

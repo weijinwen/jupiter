@@ -184,56 +184,47 @@ func main() {
 
 ## 版本化迁移
 
-`AutoMigrate` 不记录迁移版本；需要版本顺序、回滚与迁移记录时，推荐使用内置的迁移注册与统一命令（基于 `gormigrate`）：
+`AutoMigrate` 不记录迁移版本；需要版本顺序与迁移记录时，推荐使用内置的 SQL 文件迁移与统一命令（基于 [pressly/goose](https://github.com/pressly/goose)）：
 
 ```go
-// 在 main 中按数据库配置名注册迁移（对应 [jupiter.database.<name>]）
-gorm.AddMigration("mysql_example", &gormigrate.Migration{
-  ID: "2026121701",
-  Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&Product{}) },
-  Rollback: func(tx *gorm.DB) error { return tx.Migrator().DropTable(&Product{}) },
-})
+import (
+  "os"
+
+  "github.com/weijinwen/jupiter/pkg/store/gorm"
+)
+
+// 在 main 中按数据库配置名注册 SQL 迁移目录（对应 [jupiter.database.<name>]）
+gorm.AddSQLMigrations("mysql_example", os.DirFS("database"))
+```
+
+迁移文件按 goose 规范命名：`<版本号>_<描述>.sql`，例如 `database/202612170001_init.sql`：
+
+```sql
+-- +goose Up
+CREATE TABLE IF NOT EXISTS `products` (
+  `id` bigint unsigned NOT NULL AUTO_INCREMENT,
+  `code` varchar(50) NOT NULL DEFAULT '',
+  `price` int unsigned NOT NULL DEFAULT 0,
+  PRIMARY KEY (`id`)
+);
+
+-- +goose Down
+DROP TABLE `products`;
 ```
 
 统一命令入口：
 
 ```bash
-./app --config=config.toml serve            # 启动服务
-./app --config=config.toml migrate          # 执行未迁移的迁移
-./app --config=config.toml migrate:status   # 查看 applied / pending
-./app --config=config.toml run <task>       # 执行自定义 worker 任务
+./app --config=config.toml serve             # 启动服务
+./app --config=config.toml migration:run     # 执行未执行的 SQL 迁移文件
+./app --config=config.toml migration:status  # 查看 applied / pending
+./app --config=config.toml run <task>        # 执行自定义 worker 任务
 ```
 
-迁移记录默认保存在 `migrations` 表，已迁移的 ID 会自动跳过。
-
-也可以直接使用 `gormigrate` 手动控制：
-
-```go
-import "github.com/go-gormigrate/gormigrate/v2"
-
-db := gorm.StdConfig("mysql_example").MustSingleton()
-
-migrations := []*gormigrate.Migration{
-  {
-    ID: "2026121601",
-    Migrate: func(tx *gorm.DB) error { return tx.AutoMigrate(&Product{}) },
-    Rollback: func(tx *gorm.DB) error { return tx.Migrator().DropTable(&Product{}) },
-  },
-}
-
-m := gormigrate.New(db, gormigrate.DefaultOptions, migrations)
-if err := m.Migrate(); err != nil {
-  panic(err)
-}
-// 回滚最近一条已应用的迁移
-if err := m.RollbackLast(); err != nil {
-  panic(err)
-}
-```
-
-- 迁移记录默认保存在 `migrations` 表，可通过自定义 `gormigrate.Options` 修改表名/列名。
-- 迁移按切片顺序执行并跳过已应用 ID；`ID` 必须唯一。
-- 支持 `InitSchema`、`MigrateTo`、`RollbackLast`、`RollbackTo`，以及 `UseTransaction`、`ValidateUnknownMigrations` 等选项。
+- 已执行的版本记录在 `goose_db_version` 表，再次执行会自动跳过。
+- 文件内支持多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`StatementBegin/StatementEnd` 等注解。
+- MySQL 方言自动启用 goose 表锁（`goose_lock` 表）防止并发迁移。
+- 支持 `os.DirFS` 或 `embed.FS` + `fs.Sub` 作为迁移文件系统。
 
 ## 配置说明
 
