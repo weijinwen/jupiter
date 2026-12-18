@@ -124,7 +124,7 @@ DROP TABLE `users`;
 - 迁移文件按版本号升序执行，已执行的版本会自动跳过；同一版本号在文件系统内必须唯一。
 - 文件内可包含多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`-- +goose StatementBegin/StatementEnd` 等注解。
 - 默认每次迁移在事务中执行；MySQL DDL 会隐式提交，建议 SQL 写法保持可重试（如 `IF NOT EXISTS`）。
-- MySQL 方言会自动启用 goose 表锁（`goose_lock` 表）防止并发迁移；PostgreSQL / SQLite 默认不启用锁。
+- MySQL 方言在 `migration:run` 时会自动启用 goose 表锁（`goose_lock` 表）防止并发迁移；`migration:status` 不加锁，PostgreSQL / SQLite 默认不启用锁。
 - 支持 `mysql`、`postgres`、`sqlite` 三种 GORM 方言。
 
 ### 配置选项

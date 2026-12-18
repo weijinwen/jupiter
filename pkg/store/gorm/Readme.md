@@ -223,7 +223,7 @@ DROP TABLE `products`;
 
 - 已执行的版本记录在 `goose_db_version` 表，再次执行会自动跳过。
 - 文件内支持多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`StatementBegin/StatementEnd` 等注解。
-- MySQL 方言自动启用 goose 表锁（`goose_lock` 表）防止并发迁移。
+- MySQL 方言在 `migration:run` 时自动启用 goose 表锁（`goose_lock` 表）防止并发迁移；`migration:status` 不加锁。
 - 支持 `os.DirFS` 或 `embed.FS` + `fs.Sub` 作为迁移文件系统。
 
 ## 配置说明

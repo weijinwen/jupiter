@@ -118,7 +118,7 @@ func RunSQLMigrations(ctx context.Context) error {
 }
 
 func runSQLMigrationDatabase(ctx context.Context, name string) error {
-	provider, err := newSQLMigrationProvider(name)
+	provider, err := newSQLMigrationProvider(name, true)
 	if err != nil {
 		return err
 	}
@@ -149,7 +149,7 @@ func SQLMigrationStatusAll(ctx context.Context) ([]SQLMigrationStatusResult, err
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		provider, err := newSQLMigrationProvider(name)
+		provider, err := newSQLMigrationProvider(name, false)
 		if err != nil {
 			return nil, fmt.Errorf("query sql migrations of database %s: %w", name, err)
 		}
@@ -196,7 +196,7 @@ func PrintSQLMigrationStatus(ctx context.Context) error {
 	return nil
 }
 
-func newSQLMigrationProvider(name string) (*goose.Provider, error) {
+func newSQLMigrationProvider(name string, withLock bool) (*goose.Provider, error) {
 	fsys := sqlMigrations.get(name)
 	if fsys == nil {
 		return nil, fmt.Errorf("no sql migrations registered for database %s", name)
@@ -214,7 +214,7 @@ func newSQLMigrationProvider(name string) (*goose.Provider, error) {
 		return nil, err
 	}
 	opts := []goose.ProviderOption{goose.WithVerbose(true)}
-	if dialect == goose.DialectMySQL {
+	if withLock && dialect == goose.DialectMySQL {
 		locker, err := lock.NewMySQLTableLocker()
 		if err != nil {
 			return nil, fmt.Errorf("create mysql migration locker: %w", err)
