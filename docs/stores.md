@@ -70,7 +70,9 @@ func main() {
 
     // 按配置名注册 SQL 迁移目录，name 对应 [jupiter.database.<name>]
     // 也可以使用 embed.FS 配合 fs.Sub 读取内嵌的迁移文件
-    gorm.AddSQLMigrations("mysql", os.DirFS("database"))
+    if err := gorm.AddSQLMigrations("mysql", os.DirFS("database")); err != nil {
+        panic(err)
+    }
 
     // 统一入口：app serve / app migration:run / app migration:status / app run <task>
     if err := app.Run(); err != nil {
@@ -78,6 +80,41 @@ func main() {
     }
 }
 ```
+
+也可以不在代码中注册，直接在数据库配置里设置 `migrationDir` 自动启用迁移：
+
+```toml
+[jupiter.database.mysql]
+dsn = "root:secret@tcp(127.0.0.1:3306)/mysql?charset=utf8mb4&parseTime=True&loc=Local"
+# 迁移目录（相对路径基于进程工作目录）；配置后无需调用 AddSQLMigrations
+migrationDir = "database"
+# 迁移历史记录表名，默认 goose_db_version
+migrationTable = "goose_db_version"
+# 是否启用迁移锁，默认 true（MySQL 表锁 / PostgreSQL 会话锁）
+migrationLock = true
+# 是否输出每条迁移日志，默认 true
+migrationVerbose = true
+# 是否允许补跑版本号更早但尚未执行的迁移，默认 false
+migrationAllowOutOfOrder = false
+```
+
+多数据源（例如多个 MySQL、多个 PostgreSQL 或混合使用）时，为每个数据源配置独立配置名和 `migrationDir`：
+
+```toml
+[jupiter.database.mysql]
+dsn = "root:secret@tcp(127.0.0.1:3306)/mysql?charset=utf8mb4&parseTime=True&loc=Local"
+migrationDir = "database/mysql"
+
+[jupiter.database.postgres]
+dsn = "postgres://user:password@localhost:5432/app?sslmode=disable"
+migrationDir = "database/postgres"
+
+[jupiter.database.order_mysql]
+dsn = "root:secret@tcp(127.0.0.1:3306)/order?charset=utf8mb4&parseTime=True&loc=Local"
+migrationDir = "database/order_mysql"
+```
+
+每个数据源的迁移文件互不共享（MySQL 与 PostgreSQL 的 DDL 语法不同），各自维护自己的版本表；方言由 DSN 自动识别（支持 `mysql`、`postgres`、`sqlite`）。
 
 SQL 迁移文件示例（`database/202612170001_init.sql`）：
 
@@ -99,11 +136,15 @@ DROP TABLE `users`;
 # 启动服务（不会自动执行迁移，部署时先执行 migration:run）
 ./app --config=config.toml serve
 
-# 执行所有未执行的 SQL 迁移文件（已执行的自动跳过）
+# 执行所有数据源未执行的 SQL 迁移文件（已执行的自动跳过）
 ./app --config=config.toml migration:run
 
-# 查看迁移状态：applied / pending
+# 按配置名筛选，只迁移指定数据源（多个配置名用空格分隔）
+./app --config=config.toml migration:run mysql postgres
+
+# 查看迁移状态：applied / pending（同样支持按配置名筛选，不传则查看全部）
 ./app --config=config.toml migration:status
+./app --config=config.toml migration:status mysql
 
 # 执行自定义 worker 任务
 ./app --config=config.toml run send-email
@@ -114,18 +155,28 @@ DROP TABLE `users`;
 
 相关 API：
 
-- `gorm.AddSQLMigrations(name string, fsys fs.FS)`：按数据库配置名注册 SQL 迁移文件系统（`os.DirFS`、`embed.FS` + `fs.Sub` 均可）。
-- `gorm.RunSQLMigrations(ctx)`：执行所有已注册数据库中尚未执行的迁移（`migration:run` 命令使用）。
-- `gorm.SQLMigrationStatusAll(ctx)`：返回各数据库的 SQL 迁移状态列表。
-- `gorm.PrintSQLMigrationStatus(ctx)`：以文本形式打印迁移状态（`migration:status` 命令使用）。
+- `gorm.AddSQLMigrations(name string, fsys fs.FS, opts ...gorm.SQLMigrationOption) error`：按数据库配置名注册 SQL 迁移文件系统（`os.DirFS`、`embed.FS` + `fs.Sub` 均可）。数据库名或文件系统为空、选项非法、重复注册同名数据库时返回 error。可选参数优先级高于配置项，可用：
+  - `gorm.WithSQLMigrationTableName(name)`：自定义迁移历史表名
+  - `gorm.WithSQLMigrationLock(bool)`：是否启用迁移锁
+  - `gorm.WithSQLMigrationVerbose(bool)`：是否输出每条迁移日志
+  - `gorm.WithSQLMigrationAllowOutOfOrder(bool)`：是否允许补跑乱序迁移
+  - `gorm.WithSQLMigrationMySQLLockerOptions(opts...)`：MySQL 表锁参数（`goose lock.TableLockerOption`）
+  - `gorm.WithSQLMigrationPostgresSessionLockerOptions(opts...)`：PostgreSQL 会话锁参数（`goose lock.SessionLockerOption`）
+- `gorm.RunSQLMigrations(ctx, names ...string)`：执行指定（或所有）已注册数据库中尚未执行的迁移；`names` 为数据源配置名，未知配置名返回 error；显式调用的库函数在没有注册迁移时按无迁移处理。
+- `gorm.SQLMigrationStatusAll(ctx, names ...string)`：返回各数据源的 SQL 迁移状态列表（含方言 `Dialect`、目录 `Dir`、执行时间 `AppliedAt` 与单库查询错误 `Error`）；单个数据源失败不会阻塞其他数据源查询。
+- `gorm.PrintSQLMigrationStatus(ctx, names ...string)` / `gorm.WriteSQLMigrationStatus(ctx, w, names ...string)`：以文本形式打印迁移状态（包含配置名、方言、目录、applied/pending 汇总及执行时间）。
+- `migration:run` 命令在显式注册和 `migrationDir` 配置均为空时返回 error（退出码非 0），避免误判迁移成功；数据库配置缺失、DSN 为空或连接失败时同样返回 error 而不是 panic。
 
 说明：
 
 - 迁移文件按版本号升序执行，已执行的版本会自动跳过；同一版本号在文件系统内必须唯一。
 - 文件内可包含多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`-- +goose StatementBegin/StatementEnd` 等注解。
 - 默认每次迁移在事务中执行；MySQL DDL 会隐式提交，建议 SQL 写法保持可重试（如 `IF NOT EXISTS`）。
-- MySQL 方言在 `migration:run` 时会自动启用 goose 表锁（`goose_lock` 表）防止并发迁移；`migration:status` 不加锁，PostgreSQL / SQLite 默认不启用锁。
+- 多数据源执行顺序：`migration:run` 按配置名升序依次执行，某个数据源失败立即停止，错误中包含失败数据源和未执行数据源列表；修复后重跑，已成功数据源会通过版本表自动跳过。`migration:status` 单库失败会标记该库错误并继续展示其他库，最后返回非零汇总错误。
+- 筛选名称按 `[jupiter.database.<name>]` 的 `<name>` 精确匹配，未知名称直接报错；旧写法 `--cmd=migration:run` 等价于不带筛选（全部数据源）。
+- `migration:run` 时 MySQL 自动启用 goose 表锁（`goose_lock` 表）、PostgreSQL 自动启用会话级 advisory lock 防止并发迁移（锁重试默认最长约 5 分钟）；`migration:status` 不加锁；SQLite 默认不启用锁。可通过 `migrationLock = false` 关闭。
 - 支持 `mysql`、`postgres`、`sqlite` 三种 GORM 方言。
+- 日志与状态输出包含配置名、方言、迁移目录：`database mysql (dialect=mysql, dir=database/mysql): 1 applied, 0 pending`。
 
 ### 配置选项
 

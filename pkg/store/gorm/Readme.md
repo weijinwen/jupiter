@@ -194,7 +194,37 @@ import (
 )
 
 // 在 main 中按数据库配置名注册 SQL 迁移目录（对应 [jupiter.database.<name>]）
-gorm.AddSQLMigrations("mysql_example", os.DirFS("database"))
+if err := gorm.AddSQLMigrations("mysql_example", os.DirFS("database")); err != nil {
+  panic(err)
+}
+```
+
+也可以不写注册代码，直接在数据库配置中设置 `migrationDir` 自动启用迁移，并可配置 `migrationTable`、`migrationLock`、`migrationVerbose`、`migrationAllowOutOfOrder`：
+
+```toml
+[database.mysql_example]
+dsn = "mysql://user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
+# 迁移目录（相对路径基于进程工作目录）
+migrationDir = "database"
+# 迁移历史表名，默认 goose_db_version
+migrationTable = "goose_db_version"
+# 是否启用迁移锁，默认 true（MySQL 表锁 / PostgreSQL 会话锁）
+migrationLock = true
+# 是否输出每条迁移日志，默认 true
+migrationVerbose = true
+# 是否允许补跑版本号更早但尚未执行的迁移，默认 false
+migrationAllowOutOfOrder = false
+```
+
+代码注册时也可通过可变参数覆盖配置（优先级更高）：
+
+```go
+gorm.AddSQLMigrations("mysql_example", os.DirFS("database"),
+  gorm.WithSQLMigrationTableName("goose_db_version"),
+  gorm.WithSQLMigrationLock(true),
+  gorm.WithSQLMigrationVerbose(true),
+  gorm.WithSQLMigrationAllowOutOfOrder(false),
+)
 ```
 
 迁移文件按 goose 规范命名：`<版本号>_<描述>.sql`，例如 `database/202612170001_init.sql`：
@@ -215,16 +245,23 @@ DROP TABLE `products`;
 统一命令入口：
 
 ```bash
-./app --config=config.toml serve             # 启动服务
-./app --config=config.toml migration:run     # 执行未执行的 SQL 迁移文件
-./app --config=config.toml migration:status  # 查看 applied / pending
-./app --config=config.toml run <task>        # 执行自定义 worker 任务
+./app --config=config.toml serve                       # 启动服务
+./app --config=config.toml migration:run               # 执行所有数据源未执行的 SQL 迁移文件
+./app --config=config.toml migration:run mysql postgres # 只迁移指定配置名的数据源
+./app --config=config.toml migration:status            # 查看所有数据源 applied / pending
+./app --config=config.toml migration:status mysql      # 只查看指定数据源
+./app --config=config.toml run <task>                  # 执行自定义 worker 任务
 ```
 
-- 已执行的版本记录在 `goose_db_version` 表，再次执行会自动跳过。
+多数据源（多个 MySQL、多个 PostgreSQL 或混合方言）时，为每个 `[jupiter.database.<name>]` 分别配置 `migrationDir`，例如 `database/mysql`、`database/postgres`，每个数据源独立维护自己的 SQL 与版本表。不传筛选参数时操作全部已注册数据源；筛选参数按配置名精确匹配，未知名称直接报错。
+
+- 已执行的版本记录在 `goose_db_version` 表（或 `migrationTable` 指定表），再次执行会自动跳过。
 - 文件内支持多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`StatementBegin/StatementEnd` 等注解。
-- MySQL 方言在 `migration:run` 时自动启用 goose 表锁（`goose_lock` 表）防止并发迁移；`migration:status` 不加锁。
+- `migration:run` 时 MySQL 自动启用 goose 表锁（`goose_lock` 表）、PostgreSQL 自动启用会话级 advisory lock 防止并发迁移；`migration:status` 不加锁；SQLite 默认不启用锁。
+- `migration:run` 按配置名升序执行，失败即停并在错误中列出未执行的数据源；`migration:status` 单库失败不阻塞其他数据源展示，最后返回非零汇总错误。
+- 未注册任何迁移（无 `AddSQLMigrations` 且无 `migrationDir` 配置）时，`migration:run` 返回 error 并以非 0 退出码结束；配置缺失或连接失败时返回 error 而不是 panic。
 - 支持 `os.DirFS` 或 `embed.FS` + `fs.Sub` 作为迁移文件系统。
+- 状态输出（`migration:status`）包含每个数据源的配置名、方言、目录、applied/pending 汇总、版本号、文件名与执行时间，例如：`database mysql (dialect=mysql, dir=database/mysql): 1 applied, 0 pending`。
 
 ## 配置说明
 

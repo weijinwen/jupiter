@@ -16,6 +16,7 @@ package gorm
 
 import (
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/spf13/cast"
@@ -32,15 +33,42 @@ func StdConfig(name string) *Config {
 	return RawConfig(constant.ConfigKey("database." + name))
 }
 
+// stdConfigWithError 读取指定数据库配置，配置缺失或解析失败时返回 error。
+func stdConfigWithError(name string) (*Config, error) {
+	key := constant.ConfigKey("database." + name)
+	if !cfg.Exists(key) {
+		return nil, fmt.Errorf("database config %q not found", key)
+	}
+
+	config := DefaultConfig()
+	config.Name = key
+	if err := decodeConfig(key, config); err != nil {
+		return nil, fmt.Errorf("unmarshal database config %q: %w", key, err)
+	}
+
+	if xdebug.IsDevelopmentMode() {
+		xdebug.PrettyJsonPrint(key, config)
+	}
+	return config, nil
+}
+
+// decodeConfig 解析配置；缺失配置键时保持默认值（兼容 RawConfig 既有行为）。
+func decodeConfig(key string, config *Config) error {
+	if err := cfg.UnmarshalKey(key, &config, cfg.TagName("toml")); err != nil {
+		if !errors.Is(err, cfg.ErrInvalidKey) {
+			return err
+		}
+	}
+	return nil
+}
+
 // RawConfig 传入mapstructure格式的配置
 func RawConfig(key string) *Config {
 	config := DefaultConfig()
 	config.Name = key
 
-	if err := cfg.UnmarshalKey(key, &config, cfg.TagName("toml")); err != nil {
-		if !errors.Is(err, cfg.ErrInvalidKey) {
-			xlog.Jupiter().Panic("unmarshal config", xlog.FieldErr(err), xlog.FieldName(key))
-		}
+	if err := decodeConfig(key, config); err != nil {
+		xlog.Jupiter().Panic("unmarshal config", xlog.FieldErr(err), xlog.FieldName(key))
 	}
 
 	if xdebug.IsDevelopmentMode() {
@@ -85,6 +113,16 @@ type Config struct {
 	RetryWaitTime time.Duration `json:"retryWaitTime" toml:"retryWaitTime"`
 	// 指标采集开关
 	EnableMetric bool `json:"enableMetric" toml:"enableMetric"`
+	// MigrationDir SQL 迁移目录，配置后无需在代码中调用 AddSQLMigrations（相对路径基于进程工作目录）
+	MigrationDir string `json:"migrationDir" toml:"migrationDir"`
+	// MigrationTable SQL 迁移历史记录表名，为空使用 goose 默认的 goose_db_version
+	MigrationTable string `json:"migrationTable" toml:"migrationTable"`
+	// MigrationLock 是否启用迁移锁，未配置时默认启用（MySQL 表锁 / PostgreSQL 会话锁）
+	MigrationLock *bool `json:"migrationLock" toml:"migrationLock"`
+	// MigrationVerbose 是否输出每条 SQL 迁移日志，未配置时默认开启
+	MigrationVerbose *bool `json:"migrationVerbose" toml:"migrationVerbose"`
+	// MigrationAllowOutOfOrder 是否允许补跑版本号更早但尚未执行的迁移
+	MigrationAllowOutOfOrder bool `json:"migrationAllowOutOfOrder" toml:"migrationAllowOutOfOrder"`
 
 	gormConfig gorm.Config `json:"-" toml:"-"`
 }
@@ -128,4 +166,20 @@ func (config *Config) MustSingleton() *gorm.DB {
 		singleton.Store(constant.ModuleStoreGorm, config.Name, db)
 	}
 	return db
+}
+
+// singletonWithError 获取或创建数据库单例，失败时返回 error 而不是 panic。
+func (config *Config) singletonWithError() (*gorm.DB, error) {
+	if val, ok := singleton.Load(constant.ModuleStoreGorm, config.Name); ok && val != nil {
+		return val.(*gorm.DB), nil
+	}
+
+	db, err := dialWithError(config.Name, config)
+	if err != nil {
+		return nil, err
+	}
+	if db != nil {
+		singleton.Store(constant.ModuleStoreGorm, config.Name, db)
+	}
+	return db, nil
 }

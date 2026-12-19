@@ -16,6 +16,7 @@ package gorm
 
 import (
 	"errors"
+	"fmt"
 
 	prome "github.com/weijinwen/jupiter/pkg/core/metric"
 	"github.com/weijinwen/jupiter/pkg/util/xretry"
@@ -23,7 +24,7 @@ import (
 	"gorm.io/gorm"
 )
 
-// dial returns a new DB connection or an error.
+// dial 返回数据库连接；按既有约定在配置错误或 OnDialError=panic 时 panic。
 func dial(name string, config *Config) *gorm.DB {
 	if config.DSN == "" {
 		xlog.Jupiter().Panic("empty dsn", xlog.FieldName(name))
@@ -34,8 +35,37 @@ func dial(name string, config *Config) *gorm.DB {
 		xlog.Jupiter().Panic("parse dsn", xlog.FieldName(name), xlog.FieldErr(err))
 	}
 
+	db, err := dialWithRetry(name, config, dsn)
+	if err != nil {
+		if config.OnDialError == "panic" {
+			xlog.Jupiter().Panic("dial database", xlog.FieldErr(err), xlog.FieldAddr(dsn.Addr), xlog.FieldName(name))
+		}
+		xlog.Jupiter().Error("dial database", xlog.FieldAddr(dsn.Addr), xlog.FieldErr(err), xlog.FieldName(name))
+		return nil
+	}
+
+	return db
+}
+
+// dialWithError 返回数据库连接，配置错误或连接失败时返回 error 而不是 panic。
+func dialWithError(name string, config *Config) (*gorm.DB, error) {
+	if config.DSN == "" {
+		return nil, fmt.Errorf("database %s: empty dsn", name)
+	}
+	dsn, err := parseDSN(config.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("database %s: parse dsn: %w", name, err)
+	}
+	db, err := dialWithRetry(name, config, dsn)
+	if err != nil {
+		return nil, fmt.Errorf("database %s: dial database: %w", name, err)
+	}
+	return db, nil
+}
+
+func dialWithRetry(name string, config *Config, dsn *DSN) (*gorm.DB, error) {
 	var db *gorm.DB
-	err = xretry.Do(config.Retry, config.RetryWaitTime, func() error {
+	err := xretry.Do(config.Retry, config.RetryWaitTime, func() error {
 		opened, openErr := open(config)
 		if openErr != nil {
 			if config.EnableMetric {
@@ -71,12 +101,8 @@ func dial(name string, config *Config) *gorm.DB {
 		return nil
 	})
 	if err != nil {
-		if config.OnDialError == "panic" {
-			xlog.Jupiter().Panic("dial database", xlog.FieldErr(err), xlog.FieldAddr(dsn.Addr), xlog.FieldName(name))
-		}
-		xlog.Jupiter().Error("dial database", xlog.FieldAddr(dsn.Addr), xlog.FieldErr(err), xlog.FieldName(name))
-		return nil
+		return nil, err
 	}
 
-	return db
+	return db, nil
 }
