@@ -374,6 +374,27 @@ defer s.Stop()
 - `SetEnabled(name string, enabled bool) error`：开启/关闭可调度的常驻任务，立即生效。
 - `RunOnce(name string) error`：手动触发任意已注册命令一次（异步，立即返回）。
 - `Logs(ctx, LogQuery)`：分页查询任务执行日志。
+- `Output(ctx context.Context) io.Writer`：返回当前任务执行的输出 Writer，任务内写入的内容随执行日志落库到 `output` 列；每次写入默认补一个换行（内容已以 `\n` 结尾时不重复补），便于页面按行展示；不在调度任务上下文中时返回 `io.Discard`。
+- `Writeln(ctx context.Context, args ...any)`：向任务输出写入一行，语义同 `fmt.Fprintln`（参数之间加空格、末尾换行）；不在调度任务上下文中时静默丢弃。
+
+任务内记录执行输出示例：
+
+```go
+worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
+    worker.Writeln(ctx, "★[2026-12-19 12:00:08] Successful")
+    worker.Writeln(ctx, "抖音端原生免费短剧 页：0 条数：30/30")
+    worker.Writeln(ctx, "执行时间", 6.8)
+    return nil
+})
+```
+
+写入的 `output` 为：
+
+```text
+★[2026-12-19 12:00:08] Successful
+抖音端原生免费短剧 页：0 条数：30/30
+执行时间6.8
+```
 
 ## 日志存储与任务管理
 
@@ -390,7 +411,7 @@ defer s.Stop()
 
 启动时自动创建两张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
 
-- `<prefix>worker_task_logs`：执行日志，字段 `id, task, status, trigger_type, start_at, end_at, duration_ms, error, create_at`。
+- `<prefix>worker_task_logs`：执行日志，字段 `id, task, status, trigger_type, start_at, end_at, duration_ms, error, output, create_at`。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
 - `<prefix>worker_task_states`：任务启停状态，字段 `id, task, enabled, update_at`（`task` 唯一）。
 
 日志记录粒度：每次执行一条，`status` 取 `success` / `failed` / `panic` / `timeout` / `skipped`（并发跳过也记录）；`trigger_type` 取 `cron` / `immediately` / `manual`。

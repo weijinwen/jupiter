@@ -3,6 +3,7 @@ package worker
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"sync/atomic"
 	"testing"
@@ -125,4 +126,67 @@ func TestSanitizeIdentifier(t *testing.T) {
 	assert.Equal(t, "m_DROPTABLEx", sanitizeIdentifier("m_; DROP TABLE x"))
 	assert.Equal(t, "abc_123", sanitizeIdentifier("abc_123"))
 	assert.Equal(t, "", sanitizeIdentifier("中文"))
+}
+
+func TestTaskStoreMigrateAddsOutputColumnToLegacyTable(t *testing.T) {
+	dsnName := registerTestDB(t)
+
+	// 模拟旧版本建的表（没有 output 列）
+	key := constant.ConfigKey("database." + dsnName)
+	val, _ := singleton.Load(constant.ModuleStoreGorm, key)
+	db := val.(*gorm.DB)
+	require.NoError(t, db.Exec(`CREATE TABLE m_worker_task_logs (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "task" VARCHAR(128) NOT NULL DEFAULT '',
+  "status" VARCHAR(16) NOT NULL DEFAULT '',
+  "trigger_type" VARCHAR(16) NOT NULL DEFAULT '',
+  "start_at" BIGINT NOT NULL DEFAULT 0,
+  "end_at" BIGINT NOT NULL DEFAULT 0,
+  "duration_ms" BIGINT NOT NULL DEFAULT 0,
+  "error" TEXT,
+  "create_at" BIGINT NOT NULL DEFAULT 0
+)`).Error)
+
+	store, err := newTaskStore(dsnName, "")
+	require.NoError(t, err)
+
+	ctx := context.Background()
+	now := time.Now().Unix()
+	require.NoError(t, store.AppendLog(ctx, &TaskLog{Task: "legacy", Status: TaskStatusSuccess, Trigger: TaskTriggerCron, StartAt: now, EndAt: now, Output: "line1\nline2\n", CreateAt: now}))
+
+	logs, total, err := store.QueryLogs(ctx, LogQuery{Task: "legacy"})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Len(t, logs, 1)
+	assert.Equal(t, "line1\nline2\n", logs[0].Output)
+}
+
+func TestTaskOutputAddsNewlinePerWrite(t *testing.T) {
+	// 不在任务上下文中时返回 io.Discard，写入不报错
+	assert.Equal(t, io.Discard, Output(context.Background()))
+
+	ctx, output := withOutput(context.Background())
+	w := Output(ctx)
+	n, err := w.Write([]byte("第一行"))
+	require.NoError(t, err)
+	assert.Equal(t, len("第一行"), n)
+	_, err = w.Write([]byte("第二行\n"))
+	require.NoError(t, err)
+	_, err = w.Write([]byte("第三行"))
+	require.NoError(t, err)
+	// 空写入不产生空行
+	_, err = w.Write(nil)
+	require.NoError(t, err)
+
+	assert.Equal(t, "第一行\n第二行\n第三行\n", output.String())
+
+	// Writeln 语义同 fmt.Fprintln：参数间加空格、末尾换行
+	ctx2, output2 := withOutput(context.Background())
+	Writeln(ctx2, "页：0", "条数：30/30")
+	Writeln(ctx2, "执行时间", 6.8)
+	Writeln(ctx2)
+	assert.Equal(t, "页：0 条数：30/30\n执行时间 6.8\n\n", output2.String())
+
+	// 不在任务上下文中时静默丢弃，不 panic
+	Writeln(context.Background(), "ignored")
 }

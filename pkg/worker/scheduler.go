@@ -479,7 +479,7 @@ func (s *Scheduler) runTask(name string, task TaskConfig, trigger string) {
 	if !task.Concurrent {
 		if !lock.TryLock() {
 			s.logger.Warn("cron task skipped: previous run still in progress", zap.String("task", name))
-			s.recordLog(name, trigger, TaskStatusSkipped, start, "previous run still in progress")
+			s.recordLog(name, trigger, TaskStatusSkipped, start, "previous run still in progress", "")
 			return
 		}
 		defer lock.Unlock()
@@ -494,6 +494,8 @@ func (s *Scheduler) runTask(name string, task TaskConfig, trigger string) {
 		ctx, cancel = context.WithTimeout(ctx, task.Timeout)
 		defer cancel()
 	}
+	// 注入输出采集器：任务内通过 worker.Output(ctx) 写入的内容随执行日志落库
+	ctx, output := withOutput(ctx)
 
 	status := TaskStatusSuccess
 	errMsg := ""
@@ -518,11 +520,11 @@ func (s *Scheduler) runTask(name string, task TaskConfig, trigger string) {
 		}
 	}()
 
-	s.recordLog(name, trigger, status, start, errMsg)
+	s.recordLog(name, trigger, status, start, errMsg, output.String())
 }
 
 // recordLog 记录最近一次执行结果并写入存储（未配置 store 时仅保留内存与文件日志）
-func (s *Scheduler) recordLog(name, trigger, status string, start time.Time, errMsg string) {
+func (s *Scheduler) recordLog(name, trigger, status string, start time.Time, errMsg, output string) {
 	end := time.Now()
 	entry := TaskLog{
 		Task:       name,
@@ -532,6 +534,7 @@ func (s *Scheduler) recordLog(name, trigger, status string, start time.Time, err
 		EndAt:      end.Unix(),
 		DurationMs: end.Sub(start).Milliseconds(),
 		Error:      errMsg,
+		Output:     output,
 		CreateAt:   end.Unix(),
 	}
 

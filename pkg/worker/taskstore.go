@@ -60,6 +60,7 @@ type TaskLog struct {
 	EndAt      int64  `json:"end_at" gorm:"column:end_at"`
 	DurationMs int64  `json:"duration_ms" gorm:"column:duration_ms"`
 	Error      string `json:"error" gorm:"column:error"`
+	Output     string `json:"output" gorm:"column:output"`
 	CreateAt   int64  `json:"create_at" gorm:"column:create_at"`
 }
 
@@ -175,6 +176,7 @@ func (t *taskStore) migrate() error {
   `+"`end_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '结束时间',
   `+"`duration_ms`"+` bigint NOT NULL DEFAULT 0 COMMENT '耗时(毫秒)',
   `+"`error`"+` text COMMENT '错误信息',
+  `+"`output`"+` longtext COMMENT '执行输出',
   `+"`create_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '创建时间',
   PRIMARY KEY (`+"`id`"+`),
   KEY `+"`idx_task_create`"+` (`+"`task`"+`,`+"`create_at`"+`),
@@ -200,6 +202,7 @@ func (t *taskStore) migrate() error {
   "end_at" BIGINT NOT NULL DEFAULT 0,
   "duration_ms" BIGINT NOT NULL DEFAULT 0,
   "error" TEXT,
+  "output" TEXT,
   "create_at" BIGINT NOT NULL DEFAULT 0
 )`, logTable),
 			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("task", "create_at")`,
@@ -225,6 +228,7 @@ func (t *taskStore) migrate() error {
   "end_at" BIGINT NOT NULL DEFAULT 0,
   "duration_ms" BIGINT NOT NULL DEFAULT 0,
   "error" TEXT,
+  "output" TEXT,
   "create_at" BIGINT NOT NULL DEFAULT 0
 )`, logTable),
 			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("task", "create_at")`,
@@ -247,6 +251,29 @@ func (t *taskStore) migrate() error {
 		if err := t.db.Exec(stmt).Error; err != nil {
 			return fmt.Errorf("create worker task table failed: %w", err)
 		}
+	}
+	return t.ensureLogOutputColumn(dialect)
+}
+
+// ensureLogOutputColumn 为已存在的日志表补充 output 列（兼容旧版本建的表）
+func (t *taskStore) ensureLogOutputColumn(dialect string) error {
+	table := t.db.Table(t.logTable)
+	if table.Migrator().HasColumn(t.logTable, "output") {
+		return nil
+	}
+	var alter string
+	switch dialect {
+	case "mysql":
+		alter = fmt.Sprintf("ALTER TABLE %s ADD COLUMN `output` longtext COMMENT '执行输出'", t.quote(t.logTable))
+	case "postgres":
+		alter = fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT", t.quote(t.logTable), t.quote("output"))
+	case "sqlite":
+		alter = fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT", t.quote(t.logTable), t.quote("output"))
+	default:
+		return nil
+	}
+	if err := t.db.Exec(alter).Error; err != nil {
+		return fmt.Errorf("add worker task log output column failed: %w", err)
 	}
 	return nil
 }

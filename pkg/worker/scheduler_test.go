@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -1242,4 +1243,33 @@ func TestInactiveSchedulerManagementDoesNotInitializeStore(t *testing.T) {
 		assert.Zero(t, total)
 		assert.False(t, s.storeTried)
 	})
+}
+
+func TestSchedulerOutputCapturedInLog(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+	dsnName := registerTestDB(t)
+
+	RegisterResident(&testCommand{name: "outtask", fn: func(ctx context.Context) error {
+		w := Output(ctx)
+		fmt.Fprintln(w, "★[2026-12-19 12:00:08] Successful")
+		fmt.Fprint(w, "抖音端原生免费短剧 页：0 条数：30/30")
+		fmt.Fprintf(w, "执行时间%v", 6.8)
+		return nil
+	}}, farSpec)
+
+	s := startScheduler(t, &SchedulerConfig{
+		Enable:      true,
+		Store:       dsnName,
+		TablePrefix: "m_",
+		Tasks:       map[string]TaskConfig{"outtask": {Spec: farSpec}},
+	})
+	s.runTask("outtask", TaskConfig{Spec: farSpec}, TaskTriggerCron)
+
+	logs, total, err := s.Logs(context.Background(), LogQuery{Task: "outtask"})
+	require.NoError(t, err)
+	require.Equal(t, int64(1), total)
+	require.Len(t, logs, 1)
+	// 每次写入默认补换行，已带 \n 的不重复补
+	assert.Equal(t, "★[2026-12-19 12:00:08] Successful\n抖音端原生免费短剧 页：0 条数：30/30\n执行时间6.8\n", logs[0].Output)
 }
