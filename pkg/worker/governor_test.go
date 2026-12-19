@@ -12,6 +12,9 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"github.com/weijinwen/jupiter/pkg/core/constant"
+	"github.com/weijinwen/jupiter/pkg/core/singleton"
+	"gorm.io/gorm"
 )
 
 // withDefaultScheduler 将测试调度器设为全局默认，测试结束后恢复
@@ -154,4 +157,29 @@ func TestGovernorEndpointsWithoutScheduler(t *testing.T) {
 	rec = httptest.NewRecorder()
 	handleLogs(rec, httptest.NewRequest(http.MethodGet, "/worker/logs", nil))
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+func TestGovernorEndpointsWithDisabledScheduler(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+	dsnName := registerTestDB(t)
+
+	RegisterResident(&testCommand{name: "disabled", fn: func(context.Context) error { return nil }}, "@every 10s")
+	s := startScheduler(t, &SchedulerConfig{Store: dsnName})
+	withDefaultScheduler(t, s)
+
+	rec := httptest.NewRecorder()
+	handleLogs(rec, httptest.NewRequest(http.MethodGet, "/worker/logs", nil))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	rec = httptest.NewRecorder()
+	body := bytes.NewBufferString(`{"task":"disabled","enabled":false}`)
+	handleTaskEnable(rec, httptest.NewRequest(http.MethodPost, "/worker/tasks/enable", body))
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+
+	value, ok := singleton.Load(constant.ModuleStoreGorm, constant.ConfigKey("database."+dsnName))
+	require.True(t, ok)
+	db := value.(*gorm.DB)
+	assert.False(t, db.Migrator().HasTable("m_worker_task_logs"))
+	assert.False(t, db.Migrator().HasTable("m_worker_task_states"))
 }

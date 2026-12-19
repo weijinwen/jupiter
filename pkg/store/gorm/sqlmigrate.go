@@ -15,7 +15,9 @@
 package gorm
 
 import (
+	"cmp"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -27,7 +29,9 @@ import (
 	"sync"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pressly/goose/v3"
+	"github.com/pressly/goose/v3/database"
 	"github.com/pressly/goose/v3/lock"
 	"github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
@@ -35,6 +39,8 @@ import (
 	"github.com/weijinwen/jupiter/pkg/worker"
 	"github.com/weijinwen/jupiter/pkg/xlog"
 	"go.uber.org/zap"
+	gormmysql "gorm.io/driver/mysql"
+	"gorm.io/gorm"
 )
 
 // sqlMigrationEntry 单个数据库的显式 SQL 迁移注册项
@@ -232,12 +238,12 @@ func configuredSQLMigrationNames() []string {
 		return nil
 	}
 	names := make([]string, 0)
-	for name, item := range databases {
-		values, ok := item.(map[string]any)
-		if !ok {
-			continue
+	for name := range databases {
+		var config struct {
+			Dir string `toml:"migrationDir"`
 		}
-		if dir, _ := values["migrationDir"].(string); dir != "" {
+		key := constant.ConfigKey("database." + name)
+		if err := conf.UnmarshalKey(key, &config, conf.TagName("toml")); err == nil && config.Dir != "" {
 			names = append(names, name)
 		}
 	}
@@ -449,7 +455,22 @@ func runSQLMigrationDatabase(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	provider, err := newSQLMigrationProvider(target, true)
+	sqlDB, dialector, err := target.openDB()
+	if err != nil {
+		return err
+	}
+	dialect, err := gooseDialect(dialector.Name())
+	if err != nil {
+		return err
+	}
+	if dialect == goose.DialectMySQL && target.opts.lock && sqlDB.Stats().MaxOpenConnections == 1 {
+		sqlDB, err = openMySQLLockPool(dialector)
+		if err != nil {
+			return err
+		}
+		defer sqlDB.Close()
+	}
+	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, true)
 	if err != nil {
 		return err
 	}
@@ -498,29 +519,7 @@ func SQLMigrationStatusAll(ctx context.Context, names ...string) ([]SQLMigration
 		}
 
 		if resolveErr == nil {
-			provider, providerErr := newSQLMigrationProvider(target, false)
-			if providerErr != nil {
-				resolveErr = providerErr
-			} else {
-				statuses, statusErr := provider.Status(ctx)
-				if statusErr != nil {
-					resolveErr = statusErr
-				} else {
-					status := make([]SQLMigrationStatus, 0, len(statuses))
-					for _, item := range statuses {
-						if item == nil || item.Source == nil {
-							continue
-						}
-						status = append(status, SQLMigrationStatus{
-							Version:   item.Source.Version,
-							File:      filepath.Base(item.Source.Path),
-							Applied:   item.State == goose.StateApplied,
-							AppliedAt: item.AppliedAt,
-						})
-					}
-					result.Migrations = status
-				}
-			}
+			result.Migrations, resolveErr = readSQLMigrationStatus(ctx, target)
 		}
 
 		if resolveErr != nil {
@@ -534,6 +533,72 @@ func SQLMigrationStatusAll(ctx context.Context, names ...string) ([]SQLMigration
 		return results, fmt.Errorf("query sql migrations failed: %s", strings.Join(failures, "; "))
 	}
 	return results, nil
+}
+
+func readSQLMigrationStatus(ctx context.Context, target *sqlMigrationTarget) ([]SQLMigrationStatus, error) {
+	sqlDB, dialector, err := target.openDB()
+	if err != nil {
+		return nil, err
+	}
+	dialect, err := gooseDialect(dialector.Name())
+	if err != nil {
+		return nil, err
+	}
+	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, false)
+	if err != nil {
+		return nil, err
+	}
+	// Provider.Status 会在首次访问时建表。只读取文件列表与已有的版本历史。
+	sources := provider.ListSources()
+	store, err := database.NewStore(dialect, cmp.Or(target.opts.tableName, goose.DefaultTablename))
+	if err != nil {
+		return nil, err
+	}
+	conn, err := sqlDB.Conn(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Close()
+
+	statuses := make([]SQLMigrationStatus, 0, len(sources))
+	hasHistoryTable := true
+	for _, source := range sources {
+		status := SQLMigrationStatus{Version: source.Version, File: filepath.Base(source.Path)}
+		if hasHistoryTable {
+			record, err := store.GetMigration(ctx, conn, source.Version)
+			switch {
+			case err == nil:
+				status.Applied = true
+				status.AppliedAt = record.Timestamp
+			case errors.Is(err, database.ErrVersionNotFound):
+			case isMissingMigrationTable(dialect, err):
+				hasHistoryTable = false
+			default:
+				return nil, err
+			}
+		}
+		statuses = append(statuses, status)
+	}
+	return statuses, nil
+}
+
+func isMissingMigrationTable(dialect goose.Dialect, err error) bool {
+	switch dialect {
+	case goose.DialectMySQL:
+		return errors.Is(err, &mysqldriver.MySQLError{Number: 1146}) // ER_NO_SUCH_TABLE
+	case goose.DialectPostgres:
+		var pgErr interface{ SQLState() string }
+		return errors.As(err, &pgErr) && pgErr.SQLState() == "42P01" // undefined_table
+	case goose.DialectSQLite3:
+		// SQLite 将缺表和其他 SQL 编译错误都归为 SQLITE_ERROR (1)。
+		var sqliteErr interface {
+			error
+			Code() int
+		}
+		return errors.As(err, &sqliteErr) && sqliteErr.Code() == 1 && strings.Contains(sqliteErr.Error(), "no such table:")
+	default:
+		return false
+	}
 }
 
 // PrintSQLMigrationStatus 打印指定（或所有）数据库的 SQL 迁移状态，供 migration:status 命令使用。
@@ -596,33 +661,45 @@ func WriteSQLMigrationStatus(ctx context.Context, w io.Writer, names ...string) 
 	return queryErr
 }
 
-func newSQLMigrationProvider(target *sqlMigrationTarget, withLock bool) (*goose.Provider, error) {
-	if target == nil {
-		return nil, errors.New("sql migration target is nil")
-	}
+func (target *sqlMigrationTarget) openDB() (*sql.DB, gorm.Dialector, error) {
 	if target.config == nil {
 		if target.configErr != nil {
-			return nil, target.configErr
+			return nil, nil, target.configErr
 		}
-		return nil, fmt.Errorf("database config %s not found", target.name)
+		return nil, nil, fmt.Errorf("database config %s not found", target.name)
 	}
 	db, err := target.config.singletonWithError()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	if db == nil {
-		return nil, fmt.Errorf("database %s not available", target.name)
+		return nil, nil, fmt.Errorf("database %s not available", target.name)
 	}
 	sqlDB, err := db.DB()
 	if err != nil {
-		return nil, fmt.Errorf("get sql.DB of database %s: %w", target.name, err)
+		return nil, nil, fmt.Errorf("get sql.DB of database %s: %w", target.name, err)
 	}
-	dialect, err := gooseDialect(db.Dialector.Name())
-	if err != nil {
-		return nil, err
-	}
+	return sqlDB, db.Dialector, nil
+}
 
+func openMySQLLockPool(dialector gorm.Dialector) (*sql.DB, error) {
+	mysql, ok := dialector.(*gormmysql.Dialector)
+	if !ok || mysql == nil || mysql.Config == nil || mysql.Conn != nil || mysql.DSN == "" || mysql.DriverName == "" {
+		return nil, errors.New("mysql table locking with maxOpenConns=1 requires a connection pool that can be reopened from its DSN")
+	}
+	// 使用现有连接池的 DSN，即使配置已热更新，也对同一个数据库加锁并执行迁移。
+	pool, err := sql.Open(mysql.DriverName, mysql.DSN)
+	if err != nil {
+		return nil, fmt.Errorf("open mysql migration pool: %w", err)
+	}
+	// goose 持有一条迁移连接，同时从连接池获取另一条连接用于表锁和续约。
+	pool.SetMaxOpenConns(2)
+	return pool, nil
+}
+
+func newSQLMigrationProvider(target *sqlMigrationTarget, sqlDB *sql.DB, dialect goose.Dialect, withLock bool) (*goose.Provider, error) {
 	opts := []goose.ProviderOption{
+		goose.WithDisableGlobalRegistry(true),
 		goose.WithVerbose(target.opts.verbose),
 		goose.WithLogger(gooseZapLogger{fields: target.logFields()}),
 	}

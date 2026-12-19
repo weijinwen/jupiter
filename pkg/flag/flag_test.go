@@ -358,6 +358,9 @@ func TestSubcommandParsing(t *testing.T) {
 		assert.Equal(t, []string{"seed-user"}, fs.SubcommandArgs())
 		assert.Equal(t, "config.toml", fs.String("config"))
 		assert.Equal(t, "5m", fs.String("cmd-timeout"))
+		assert.Equal(t, []string{"run", "seed-user", "--cmd-timeout=5m"}, fs.FlagSet.Args())
+		assert.Equal(t, "seed-user", fs.Arg(1))
+		assert.Equal(t, 3, fs.NArg())
 	})
 
 	t.Run("flag with separate value before subcommand", func(t *testing.T) {
@@ -367,6 +370,7 @@ func TestSubcommandParsing(t *testing.T) {
 		require.NoError(t, fs.Parse())
 		assert.Equal(t, "migrate", fs.Subcommand())
 		assert.Equal(t, "config.toml", fs.String("config"))
+		assert.Equal(t, []string{"migrate"}, fs.Args())
 	})
 
 	t.Run("no subcommand", func(t *testing.T) {
@@ -376,5 +380,22 @@ func TestSubcommandParsing(t *testing.T) {
 		require.NoError(t, fs.Parse())
 		assert.Equal(t, "", fs.Subcommand())
 		assert.Empty(t, fs.SubcommandArgs())
+	})
+
+	t.Run("arguments after delimiter", func(t *testing.T) {
+		withArgs(t, "app", "--config=config.toml", "--", "run", "-task", "--")
+		fs := newTestFlagSet()
+		fs.Register(&StringFlag{Name: "config"})
+		require.NoError(t, fs.Parse())
+		assert.Equal(t, "run", fs.Subcommand())
+		assert.Equal(t, []string{"-task", "--"}, fs.SubcommandArgs())
+		assert.Equal(t, []string{"run", "-task", "--"}, fs.Args())
+	})
+
+	t.Run("missing flag value with a subcommand", func(t *testing.T) {
+		withArgs(t, "app", "run", "seed-user", "--config")
+		fs := newTestFlagSet()
+		fs.Register(&StringFlag{Name: "config"})
+		require.ErrorContains(t, fs.Parse(), "flag needs an argument: -config")
 	})
 }

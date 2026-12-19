@@ -13,6 +13,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/weijinwen/jupiter/pkg/conf"
+	"gorm.io/gorm"
 )
 
 // boolPtr 返回 bool 指针，便于构造任务级 enable
@@ -505,6 +506,97 @@ func TestSchedulerStartTwiceAndAfterStop(t *testing.T) {
 	assert.Error(t, s.Start())
 }
 
+func TestSchedulerConcurrentStart(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+	s := NewScheduler(&SchedulerConfig{Enable: true})
+	t.Cleanup(s.Stop)
+
+	firstResolving := make(chan struct{})
+	release := make(chan struct{})
+	var resolutions atomic.Int32
+	resolveSchedulerCommand = func() (string, bool, error) {
+		if resolutions.Add(1) == 1 {
+			close(firstResolving)
+			<-release
+		}
+		return "", false, nil
+	}
+	first := make(chan error, 1)
+	go func() { first <- s.Start() }()
+	<-firstResolving
+
+	second := make(chan error, 1)
+	go func() { second <- s.Start() }()
+	var secondErr error
+	select {
+	case secondErr = <-second:
+		close(release)
+	case <-time.After(25 * time.Millisecond):
+		close(release)
+		secondErr = <-second
+	}
+	require.NoError(t, <-first)
+	require.Error(t, secondErr)
+}
+
+func TestSchedulerStopDuringStart(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+
+	resolving := make(chan struct{})
+	release := make(chan struct{})
+	resolveSchedulerCommand = func() (string, bool, error) {
+		close(resolving)
+		<-release
+		return "", false, nil
+	}
+	s := NewScheduler(&SchedulerConfig{Enable: true})
+	t.Cleanup(s.Stop)
+	started := make(chan error, 1)
+	go func() { started <- s.Start() }()
+	<-resolving
+	s.Stop()
+	close(release)
+	require.Error(t, <-started)
+	assert.False(t, s.isRunning())
+}
+
+func TestSchedulerConcurrentStopWaitsForRunningTask(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+
+	running := make(chan struct{})
+	canceled := make(chan struct{})
+	release := make(chan struct{})
+	RegisterFunc("slow", func(ctx context.Context) error {
+		close(running)
+		<-ctx.Done()
+		close(canceled)
+		<-release
+		return ctx.Err()
+	})
+	s := startScheduler(t, &SchedulerConfig{Enable: true, StopTimeout: time.Second})
+	require.NoError(t, s.RunOnce("slow"))
+	<-running
+
+	first := make(chan struct{})
+	go func() { s.Stop(); close(first) }()
+	<-canceled
+	second := make(chan struct{})
+	go func() { s.Stop(); close(second) }()
+	select {
+	case <-second:
+		close(release)
+		<-first
+		t.Fatal("second Stop returned while the task was running")
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	<-first
+	<-second
+}
+
 func TestSchedulerConcurrentRunSafety(t *testing.T) {
 	withNoCommand(t)
 	resetRegistry(t)
@@ -783,18 +875,38 @@ func TestSchedulerLogsAndLastResult(t *testing.T) {
 	RegisterResident(&testCommand{name: "logtask", fn: func(ctx context.Context) error {
 		atomic.AddInt32(&calls, 1)
 		return nil
-	}}, "@every 10s")
+	}}, farSpec)
 
 	s := startScheduler(t, &SchedulerConfig{
 		Enable:      true,
 		Store:       dsnName,
 		TablePrefix: "m_",
-		Tasks:       map[string]TaskConfig{"logtask": {Spec: "@every 10s"}},
+		Tasks:       map[string]TaskConfig{"logtask": {Spec: farSpec}},
 	})
-	require.NotNil(t, s.getStore())
-
-	s.runTask("logtask", TaskConfig{Spec: "@every 10s"}, TaskTriggerCron)
+	store := s.getStore()
+	require.NotNil(t, store)
+	inserting := make(chan struct{})
+	release := make(chan struct{})
+	require.NoError(t, store.db.Callback().Create().Before("gorm:create").Register("pause_log_insert", func(*gorm.DB) {
+		close(inserting)
+		<-release
+	}))
+	done := make(chan struct{})
+	go func() {
+		s.runTask("logtask", TaskConfig{Spec: farSpec}, TaskTriggerCron)
+		close(done)
+	}()
+	<-inserting
+	beforeInsert := s.Tasks()[0].LastRun
+	close(release)
+	<-done
 	assert.Equal(t, int32(1), atomic.LoadInt32(&calls))
+	require.NotNil(t, beforeInsert)
+	assert.Zero(t, beforeInsert.ID)
+	latest := s.Tasks()[0].LastRun
+	require.NotNil(t, latest)
+	assert.NotZero(t, latest.ID)
+	latest.Status = TaskStatusFailed
 
 	// 最近一次执行结果
 	s.mu.Lock()
@@ -918,6 +1030,50 @@ func TestSchedulerSetEnabledPersistsAndApplies(t *testing.T) {
 	assert.NotContains(t, s2.entries, "toggle")
 }
 
+func TestSchedulerConcurrentSetEnabledKeepsStoreAndCronInSync(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+	RegisterResident(&testCommand{name: "toggle", fn: func(context.Context) error { return nil }}, farSpec)
+	s := startScheduler(t, &SchedulerConfig{Enable: true, Store: registerTestDB(t)})
+	store := s.getStore()
+	require.NotNil(t, store)
+
+	enabledPersisted := make(chan struct{})
+	disabledPersisted := make(chan struct{})
+	release := make(chan struct{})
+	require.NoError(t, store.db.Callback().Create().After("gorm:commit_or_rollback_transaction").Register("pause_enable", func(tx *gorm.DB) {
+		state, ok := tx.Statement.Dest.(*TaskState)
+		if !ok {
+			return
+		}
+		if state.Enabled == 1 {
+			close(enabledPersisted)
+			<-release
+		} else {
+			close(disabledPersisted)
+		}
+	}))
+	enabled := make(chan error, 1)
+	go func() { enabled <- s.SetEnabled("toggle", true) }()
+	<-enabledPersisted
+	disabled := make(chan error, 1)
+	go func() { disabled <- s.SetEnabled("toggle", false) }()
+	select {
+	case <-disabledPersisted:
+	case <-time.After(25 * time.Millisecond):
+	}
+	close(release)
+	require.NoError(t, <-enabled)
+	require.NoError(t, <-disabled)
+
+	states, err := store.LoadStates(context.Background())
+	require.NoError(t, err)
+	require.Contains(t, states, "toggle")
+	assert.False(t, states["toggle"])
+	assert.False(t, s.Tasks()[0].Enabled)
+	assert.Empty(t, s.cron.Entries())
+}
+
 func TestSchedulerTasksList(t *testing.T) {
 	withNoCommand(t)
 	resetRegistry(t)
@@ -1025,6 +1181,8 @@ func TestSchedulerMemoryModeWithoutStore(t *testing.T) {
 
 	// 执行仍可用，只记内存最近结果
 	s.runTask("mem", TaskConfig{Spec: "@every 10s"}, TaskTriggerCron)
+	assert.Nil(t, s.Tasks()[0].LastRun)
+	s.runTask("mem", TaskConfig{Spec: "@every 10s"}, TaskTriggerManual)
 	s.mu.Lock()
 	lr := s.lastResults["mem"]
 	s.mu.Unlock()
@@ -1042,7 +1200,13 @@ func TestSchedulerSetEnabledBeforeStart(t *testing.T) {
 		return nil
 	}}, "@every 10s")
 
-	s := NewScheduler(&SchedulerConfig{Enable: true, ImmediatelyRun: true})
+	s := NewScheduler(&SchedulerConfig{Enable: true, ImmediatelyRun: true, Store: registerTestDB(t)})
+	logs, total, err := s.Logs(context.Background(), LogQuery{})
+	require.NoError(t, err)
+	assert.Empty(t, logs)
+	assert.Zero(t, total)
+	assert.False(t, s.storeTried)
+
 	require.NoError(t, s.SetEnabled("pre", false))
 	require.NoError(t, s.Start())
 	t.Cleanup(s.Stop)
@@ -1050,4 +1214,32 @@ func TestSchedulerSetEnabledBeforeStart(t *testing.T) {
 	time.Sleep(30 * time.Millisecond)
 	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
 	assert.NotContains(t, s.entries, "pre")
+}
+
+func TestInactiveSchedulerManagementDoesNotInitializeStore(t *testing.T) {
+	resetRegistry(t)
+	RegisterResident(&testCommand{name: "toggle", fn: func(context.Context) error { return nil }}, farSpec)
+
+	t.Run("globally disabled", func(t *testing.T) {
+		withNoCommand(t)
+		s := startScheduler(t, &SchedulerConfig{Store: "unused-store"})
+		assert.Error(t, s.SetEnabled("toggle", false))
+		logs, total, err := s.Logs(context.Background(), LogQuery{})
+		require.NoError(t, err)
+		assert.Empty(t, logs)
+		assert.Zero(t, total)
+		assert.False(t, s.storeTried)
+	})
+
+	t.Run("command mode", func(t *testing.T) {
+		withNoCommand(t)
+		resolveSchedulerCommand = func() (string, bool, error) { return "toggle", true, nil }
+		s := startScheduler(t, &SchedulerConfig{Enable: true, Store: "unused-store"})
+		assert.Error(t, s.SetEnabled("toggle", false))
+		logs, total, err := s.Logs(context.Background(), LogQuery{})
+		require.NoError(t, err)
+		assert.Empty(t, logs)
+		assert.Zero(t, total)
+		assert.False(t, s.storeTried)
+	})
 }

@@ -152,9 +152,12 @@ func (app *Application) Run(servers ...server.Server) error {
 	app.smu.Unlock()
 
 	hooks.Do(hooks.Stage_BeforeRun)
+	defer app.clean()
+	if scheduler := worker.DefaultScheduler(); scheduler != nil {
+		defer scheduler.Stop()
+	}
 
 	app.waitSignals() //start signal listen task in goroutine
-	defer app.clean()
 
 	// start servers and govern server
 	app.cycle.Run(app.startServers)
@@ -179,6 +182,7 @@ func (app *Application) Stop() (err error) {
 	app.stopOnce.Do(func() {
 		close(app.stopped)
 		app.runHooks(hooks.Stage_BeforeStop)
+		app.stopWorker()
 		//stop servers
 		for _, s := range app.servers {
 			func(s server.Server) {
@@ -202,6 +206,7 @@ func (app *Application) GracefulStop(ctx context.Context) (err error) {
 	app.stopOnce.Do(func() {
 		close(app.stopped)
 		app.runHooks(hooks.Stage_BeforeStop)
+		app.stopWorker()
 		//stop servers
 		for _, s := range app.servers {
 			func(s server.Server) {
@@ -220,6 +225,16 @@ func (app *Application) GracefulStop(ctx context.Context) (err error) {
 		app.cycle.Close()
 	})
 	return err
+}
+
+// stopWorker schedules worker shutdown alongside server shutdown.
+func (app *Application) stopWorker() {
+	if scheduler := worker.DefaultScheduler(); scheduler != nil {
+		app.cycle.Run(func() error {
+			scheduler.Stop()
+			return nil
+		})
+	}
 }
 
 // waitSignals wait signal

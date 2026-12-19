@@ -106,7 +106,7 @@ go run main.go --config=config.toml run send-email --cmd-timeout=300s
 
 子命令解析规则：
 
-- 命令行第一个非 flag 参数视为子命令，紧随其后的连续非 flag 参数为子命令参数（如 `run send-email`）。
+- 命令行第一个位置参数视为子命令，其余位置参数均为子命令参数，可与 flag 交错书写。
 - `serve`：忽略命令执行，正常启动应用（等价于不传子命令）。
 - `run <task>`：执行名为 `<task>` 的 worker 命令；缺少任务名时报错退出。
 - 其他子命令（如 `migration:run`、`migration:status`）：直接作为 worker 命令名执行。
@@ -345,7 +345,7 @@ worker.Register(&handler.DetailsSyncToSearchCommand{})
 - **表达式**：默认 5 段 cron（`分 时 日 月 周`），`withSeconds = true` 时按 6 段（`秒 分 时 日 月 周`）解析；`@every 10s` 始终可用（注意 `@every` 最小粒度为 1 秒，小于 1 秒会向上取整）。
 - **并发**：同一任务默认串行，上一次未结束时下一次触发被跳过并记日志；`concurrent = true` 放开。
 - **异常处理**：任务执行 panic 会被 recover 并记录堆栈；非法配置（未注册的命令名、空 `spec`、非法表达式）只记 Error 日志并跳过该项，不影响其余任务，也不阻塞启动。
-- **停止**：收到 SIGINT/SIGTERM 时不再触发新任务，取消在跑任务的上下文，最多等待 `stopTimeout` 后退出，超时记 Warn 日志。
+- **停止**：收到 SIGINT/SIGTERM 时，应用并行关闭调度器和服务器。调度器停止触发新任务，取消在跑任务的上下文，最多等待 `stopTimeout`，超时记 Warn 日志。
 - **未实现字段**：旧配置中的 `distributedTask`、`waitLockTime`、`concurrentDelay` 暂未实现，会被忽略且不报错（多实例部署时每个实例都会各自调度，需要外部保证不重复执行）。
 
 ### 编程接口
@@ -399,22 +399,22 @@ defer s.Stop()
 
 ### governor 管理端点
 
-端点注册在 governor 端口（默认 9092），按敏感端点保护：配置了 `authToken` 时需 `Authorization: Bearer <token>`，未配置时仅允许本机 loopback 访问。
+端点注册在 governor 端口（默认 9093）。配置了 `authToken` 时需 `Authorization: Bearer <token>`，未配置时仅允许本机 loopback 访问。常驻调度器未运行时，端点返回 HTTP 503。
 
 ```bash
 # 任务列表（全部命令，含类型、启用状态、spec、来源、上次执行结果）
-curl 'http://127.0.0.1:9092/worker/tasks'
+curl 'http://127.0.0.1:9093/worker/tasks'
 
 # 执行日志（分页 + 按任务/状态/时间筛选，start/end 为 Unix 秒）
-curl 'http://127.0.0.1:9092/worker/logs?task=aiPrintPoll&status=failed&page=1&pageSize=20'
+curl 'http://127.0.0.1:9093/worker/logs?task=aiPrintPoll&status=failed&page=1&pageSize=20'
 
 # 开启/关闭常驻任务（立即生效并持久化）
-curl -X POST 'http://127.0.0.1:9092/worker/tasks/enable' \
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/enable' \
     -H 'Content-Type: application/json' \
     -d '{"task":"aiPrintPoll","enabled":false}'
 
 # 手动触发任意已注册命令一次（异步执行，遵循并发跳过规则）
-curl -X POST 'http://127.0.0.1:9092/worker/tasks/run' \
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/run' \
     -H 'Content-Type: application/json' \
     -d '{"task":"aiPrintPoll"}'
 ```

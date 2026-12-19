@@ -78,7 +78,7 @@ watch := flag.Bool("watch")
 
 ### 子命令解析
 
-`flag.Parse()` 会识别命令行第一个非 flag 参数作为子命令，其后的连续非 flag 参数作为子命令参数：
+`flag.Parse()` 将第一个位置参数作为子命令，后续位置参数可通过 `flag.SubcommandArgs()` 读取。
 
 ```go
 flag.Parse()
@@ -87,7 +87,7 @@ sub := flag.Subcommand()      // 如 "serve"、"migration:run"、"run"
 args := flag.SubcommandArgs() // 如 ["send-email"]
 ```
 
-子命令可写在 flag 之前或之后；`--config config.toml` 这类带值 flag 的值不会被误判为子命令。
+子命令前后都可以写 flag。`--config config.toml` 中的 `config.toml` 会作为 flag 值解析。嵌入的标准 `FlagSet.Args()` 保留第一个位置参数开始的原始参数，或保留解析结束符 `--` 之后的参数。
 
 ## 参数类型
 

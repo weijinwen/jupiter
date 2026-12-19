@@ -140,7 +140,7 @@ func isSensitivePath(path string) bool {
 	case "/configs", "/debug/config", "/debug/env", "/metrics":
 		return true
 	}
-	if strings.HasPrefix(path, "/debug/pprof/") {
+	if strings.HasPrefix(path, profilingPath) {
 		return true
 	}
 	// 定时任务管理端点：可触发任务执行与启停，按敏感端点保护

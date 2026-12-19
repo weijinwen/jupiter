@@ -257,7 +257,8 @@ DROP TABLE `products`;
 
 - 已执行的版本记录在 `goose_db_version` 表（或 `migrationTable` 指定表），再次执行会自动跳过。
 - 文件内支持多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`StatementBegin/StatementEnd` 等注解。
-- `migration:run` 时 MySQL 自动启用 goose 表锁（`goose_lock` 表）、PostgreSQL 自动启用会话级 advisory lock 防止并发迁移；`migration:status` 不加锁；SQLite 默认不启用锁。
+- `migration:run` 时 MySQL 默认启用 goose 表锁（`goose_lock` 表），PostgreSQL 默认启用会话级 advisory lock，SQLite 默认不启用锁。MySQL 业务连接池上限为 1 时，使用该连接池的 DSN 建立一个临时的双连接池供锁和迁移使用。
+- `migration:status` 只读取历史记录。历史表不存在时，所有 SQL 文件显示为 `pending`。MySQL DSN 需要设置 `parseTime=true` 以读取表锁租约和迁移执行时间。
 - `migration:run` 按配置名升序执行，失败即停并在错误中列出未执行的数据源；`migration:status` 单库失败不阻塞其他数据源展示，最后返回非零汇总错误。
 - 未注册任何迁移（无 `AddSQLMigrations` 且无 `migrationDir` 配置）时，`migration:run` 返回 error 并以非 0 退出码结束；配置缺失或连接失败时返回 error 而不是 panic。
 - 支持 `os.DirFS` 或 `embed.FS` + `fs.Sub` 作为迁移文件系统。

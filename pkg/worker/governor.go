@@ -21,8 +21,6 @@ import (
 	"strconv"
 	"strings"
 	"time"
-
-	"github.com/weijinwen/jupiter/pkg/server/governor"
 )
 
 // response 管理端点统一 JSON 响应
@@ -52,7 +50,7 @@ func writeError(w http.ResponseWriter, code int, msg string) {
 // currentScheduler 返回全局调度器；尚未启动时返回错误响应
 func currentScheduler(w http.ResponseWriter) *Scheduler {
 	s := DefaultScheduler()
-	if s == nil {
+	if s == nil || !s.isRunning() {
 		writeError(w, http.StatusServiceUnavailable, "cron scheduler not started")
 		return nil
 	}
@@ -185,9 +183,10 @@ func handleTaskRun(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"task": req.Task, "triggered": true})
 }
 
-func init() {
-	governor.HandleFunc("/worker/tasks", handleTasks)
-	governor.HandleFunc("/worker/logs", handleLogs)
-	governor.HandleFunc("/worker/tasks/enable", handleTaskEnable)
-	governor.HandleFunc("/worker/tasks/run", handleTaskRun)
+// RegisterGovernorHandlers registers worker management routes on the governor's mux.
+func RegisterGovernorHandlers(register func(string, http.HandlerFunc)) {
+	register("/worker/tasks", handleTasks)
+	register("/worker/logs", handleLogs)
+	register("/worker/tasks/enable", handleTaskEnable)
+	register("/worker/tasks/run", handleTaskRun)
 }

@@ -17,16 +17,20 @@ package gorm
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/pressly/goose/v3"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	cfg "github.com/weijinwen/jupiter/pkg/conf"
+	gormmysql "gorm.io/driver/mysql"
 )
 
 // resetSQLMigrationRegistry 清空全局 SQL 迁移注册表，并在测试结束后恢复。
@@ -112,6 +116,7 @@ INSERT INTO sql_posts (id, title) VALUES (1, 'hello');
 	assert.Equal(t, "202612170001_init.sql", status[0].Migrations[0].File)
 	assert.False(t, status[0].Migrations[0].Applied)
 	assert.False(t, status[0].Migrations[1].Applied)
+	assert.False(t, db.Migrator().HasTable(goose.DefaultTablename))
 
 	require.NoError(t, RunSQLMigrations(ctx))
 	assert.True(t, db.Migrator().HasTable("sql_users"))
@@ -198,6 +203,12 @@ CREATE TABLE opt_items (id INTEGER PRIMARY KEY);
 	assert.True(t, db.Migrator().HasTable("opt_items"))
 	assert.True(t, db.Migrator().HasTable("custom_goose_version"))
 	assert.False(t, db.Migrator().HasTable("goose_db_version"))
+	status, err := SQLMigrationStatusAll(ctx)
+	require.NoError(t, err)
+	require.Len(t, status, 1)
+	require.Len(t, status[0].Migrations, 1)
+	assert.True(t, status[0].Migrations[0].Applied)
+	assert.False(t, status[0].Migrations[0].AppliedAt.IsZero())
 }
 
 // TestSQLMigrationsFromConfig 验证无需代码注册，直接通过数据库配置项启用迁移。
@@ -211,7 +222,7 @@ func TestSQLMigrationsFromConfig(t *testing.T) {
 	writeSQLMigration(t, migrationDir, "202612170001_init.sql", `-- +goose Up
 CREATE TABLE cfg_items (id INTEGER PRIMARY KEY);
 `)
-	extra := fmt.Sprintf("migrationDir = %q\nmigrationTable = %q\nmigrationLock = false\nmigrationVerbose = false\nmigrationAllowOutOfOrder = true\n",
+	extra := fmt.Sprintf("MigrationDir = %q\nmigrationTable = %q\nmigrationLock = false\nmigrationVerbose = false\nmigrationAllowOutOfOrder = true\n",
 		migrationDir, "cfg_goose_version")
 	loadMigrationTestConfigWithExtra(t, "sql-migrate-config", dsn, extra)
 
@@ -244,6 +255,128 @@ CREATE TABLE cfg_items (id INTEGER PRIMARY KEY);
 	var buf bytes.Buffer
 	require.NoError(t, WriteSQLMigrationStatus(ctx, &buf))
 	assert.Contains(t, buf.String(), "database sql-migrate-config (dialect=sqlite, dir="+migrationDir+"): 1 applied, 0 pending")
+}
+
+func TestSQLMigrationsIgnoreGooseGlobalRegistry(t *testing.T) {
+	resetSQLMigrationRegistry(t)
+	calls := 0
+	goose.AddNamedMigrationContext("202612170002_external.go", func(context.Context, *sql.Tx) error {
+		calls++
+		return nil
+	}, nil)
+	t.Cleanup(goose.ResetGlobalMigrations)
+
+	dir := t.TempDir()
+	writeSQLMigration(t, dir, "202612170001_init.sql", `-- +goose NO TRANSACTION
+-- +goose Up
+CREATE TABLE isolated_items (id INTEGER PRIMARY KEY);
+`)
+	loadRawMigrationTestConfig(t, `
+[jupiter.database.isolated-a]
+dsn = "file:isolated-a?mode=memory&cache=shared"
+maxOpenConns = 1
+
+[jupiter.database.isolated-b]
+dsn = "file:isolated-b?mode=memory&cache=shared"
+maxOpenConns = 1
+`)
+	for _, name := range []string{"isolated-a", "isolated-b"} {
+		require.NoError(t, AddSQLMigrations(name, os.DirFS(dir)))
+		db := StdConfig(name).MustSingleton()
+		t.Cleanup(func() { closeTestDB(t, db) })
+	}
+
+	ctx := t.Context()
+	require.NoError(t, RunSQLMigrations(ctx))
+	assert.Zero(t, calls)
+	statuses, err := SQLMigrationStatusAll(ctx)
+	require.NoError(t, err)
+	require.Len(t, statuses, 2)
+	for _, status := range statuses {
+		require.Len(t, status.Migrations, 1)
+		assert.Equal(t, "202612170001_init.sql", status.Migrations[0].File)
+		assert.True(t, status.Migrations[0].Applied)
+	}
+}
+
+func TestSQLMigrationStatusWithReadOnlyDatabase(t *testing.T) {
+	resetSQLMigrationRegistry(t)
+	dir := t.TempDir()
+	dsn := "file:" + filepath.Join(dir, "readonly.db")
+	config := DefaultConfig()
+	config.DSN = dsn
+	db := config.MustBuild()
+	require.NotNil(t, db)
+	closeTestDB(t, db)
+
+	loadMigrationTestConfig(t, "status-read-only", dsn+"?mode=ro")
+	writeSQLMigration(t, dir, "202612170001_init.sql", `-- +goose Up
+CREATE TABLE unused_items (id INTEGER PRIMARY KEY);
+`)
+	require.NoError(t, AddSQLMigrations("status-read-only", os.DirFS(dir)))
+
+	statuses, err := SQLMigrationStatusAll(t.Context())
+	require.NoError(t, err)
+	require.Len(t, statuses, 1)
+	require.Len(t, statuses[0].Migrations, 1)
+	assert.False(t, statuses[0].Migrations[0].Applied)
+	db = StdConfig("status-read-only").MustSingleton()
+	t.Cleanup(func() { closeTestDB(t, db) })
+	assert.False(t, db.Migrator().HasTable(goose.DefaultTablename))
+}
+
+func TestSQLMigrationStatusReportsInvalidHistory(t *testing.T) {
+	resetSQLMigrationRegistry(t)
+	loadMigrationTestConfig(t, "status-invalid-history", "file:invalid-history?mode=memory&cache=shared")
+	db := StdConfig("status-invalid-history").MustSingleton()
+	t.Cleanup(func() { closeTestDB(t, db) })
+	require.NoError(t, db.Exec("CREATE TABLE goose_db_version (version_id INTEGER)").Error)
+	dir := t.TempDir()
+	writeSQLMigration(t, dir, "202612170001_init.sql", "-- +goose Up\nSELECT 1;\n")
+	require.NoError(t, AddSQLMigrations("status-invalid-history", os.DirFS(dir)))
+
+	statuses, err := SQLMigrationStatusAll(t.Context())
+	require.ErrorContains(t, err, "no such column: tstamp")
+	require.Len(t, statuses, 1)
+	assert.Empty(t, statuses[0].Migrations)
+}
+
+func TestSQLMigrationMySQLLockPoolUsesCachedConnection(t *testing.T) {
+	const cachedDSN = "file:lock-pool-cached?mode=memory&cache=shared"
+	const reloadedDSN = "file:lock-pool-reloaded?mode=memory&cache=shared"
+	loadMigrationTestConfigWithExtra(t, "lock-pool", cachedDSN, "maxOpenConns = 1\n")
+	db := StdConfig("lock-pool").MustSingleton()
+	t.Cleanup(func() { closeTestDB(t, db) })
+	require.NoError(t, db.Exec("CREATE TABLE cached_database (id INTEGER PRIMARY KEY)").Error)
+	// Use SQLite behind the cached MySQL dialector to exercise the reopen path without TCP.
+	cachedDialector := &gormmysql.Dialector{Config: &gormmysql.Config{DriverName: "sqlite", DSN: cachedDSN}}
+	db.Dialector = cachedDialector
+	cfg.Set("jupiter.database.lock-pool.dsn", reloadedDSN)
+	target := &sqlMigrationTarget{config: StdConfig("lock-pool")}
+	require.Equal(t, reloadedDSN, target.config.DSN)
+
+	applicationPool, dialector, err := target.openDB()
+	require.NoError(t, err)
+	require.Same(t, cachedDialector, dialector)
+	migrationPool, err := openMySQLLockPool(dialector)
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = migrationPool.Close() })
+	assert.NotSame(t, applicationPool, migrationPool)
+	assert.Equal(t, 1, applicationPool.Stats().MaxOpenConnections)
+	assert.Equal(t, 2, migrationPool.Stats().MaxOpenConnections)
+
+	ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+	defer cancel()
+	first, err := migrationPool.Conn(ctx)
+	require.NoError(t, err)
+	defer first.Close()
+	var count int
+	require.NoError(t, migrationPool.QueryRowContext(ctx, "SELECT count(*) FROM cached_database").Scan(&count))
+
+	cachedDialector.Conn = applicationPool
+	unreopenable, err := openMySQLLockPool(cachedDialector)
+	require.ErrorContains(t, err, "can be reopened from its DSN")
+	require.Nil(t, unreopenable)
 }
 
 // TestSQLMigrationsConfigErrorNoPanic 验证数据库配置缺失或 DSN 为空时返回错误而不是 panic。

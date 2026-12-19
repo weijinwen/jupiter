@@ -17,8 +17,9 @@ package governor
 import (
 	"encoding/json"
 	"net/http"
-	"net/http/pprof"
 	"runtime/debug"
+
+	"github.com/weijinwen/jupiter/pkg/worker"
 )
 
 var (
@@ -33,11 +34,8 @@ func init() {
 		_ = json.NewEncoder(resp).Encode(routes)
 	})
 
-	HandleFunc("/debug/pprof/", pprof.Index)
-	HandleFunc("/debug/pprof/cmdline", pprof.Cmdline)
-	HandleFunc("/debug/pprof/profile", pprof.Profile)
-	HandleFunc("/debug/pprof/symbol", pprof.Symbol)
-	HandleFunc("/debug/pprof/trace", pprof.Trace)
+	registerProfilingRoutes()
+	worker.RegisterGovernorHandlers(HandleFunc)
 
 	if info, ok := debug.ReadBuildInfo(); ok {
 		HandleFunc("/modInfo", func(w http.ResponseWriter, r *http.Request) {

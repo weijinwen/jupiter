@@ -16,14 +16,20 @@ package application
 
 import (
 	"context"
+	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/BurntSushi/toml"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
+	"github.com/stretchr/testify/require"
+	"github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/hooks"
 	"github.com/weijinwen/jupiter/pkg/server"
+	"github.com/weijinwen/jupiter/pkg/worker"
 )
 
 // MockServer 是 server.Server 的模拟实现
@@ -216,6 +222,88 @@ func TestApplication_GracefulStop(t *testing.T) {
 	err := app.GracefulStop(ctx)
 	assert.NoError(t, err)
 	assert.True(t, server1.stopped)
+}
+
+func TestApplication_GracefulStopDrainsServersWhileWorkerStops(t *testing.T) {
+	app := DefaultApp()
+	started := make(chan struct{})
+	serverStopping := make(chan struct{})
+	finished := make(chan struct{})
+	const taskName = "test-graceful-worker"
+	testScheduledWorker(t, taskName, func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		<-serverStopping
+		close(finished)
+		return nil
+	})
+
+	serverContext := make(chan error, 1)
+	srv := &MockServer{name: "http", scheme: "http"}
+	srv.On("GracefulStop", mock.Anything).Run(func(args mock.Arguments) {
+		serverContext <- args.Get(0).(context.Context).Err()
+		close(serverStopping)
+	}).Return(nil).Once()
+	require.NoError(t, app.Serve(srv))
+	app.runHooks(hooks.Stage_BeforeRun)
+	select {
+	case <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("scheduled worker did not start")
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+	defer cancel()
+	require.NoError(t, app.GracefulStop(ctx))
+	require.NoError(t, <-serverContext)
+	select {
+	case <-finished:
+	default:
+		t.Fatal("GracefulStop returned before the scheduled worker finished")
+	}
+}
+
+func TestApplication_RunStopsWorkerOnServerError(t *testing.T) {
+	app := DefaultApp()
+	started := make(chan struct{})
+	finished := make(chan struct{})
+	testScheduledWorker(t, "test-server-error-worker", func(ctx context.Context) error {
+		close(started)
+		<-ctx.Done()
+		close(finished)
+		return nil
+	})
+
+	srv := &MockServer{name: "http", scheme: "http"}
+	srv.On("Serve").Run(func(mock.Arguments) {
+		select {
+		case <-started:
+		case <-time.After(3 * time.Second):
+		}
+	}).Return(assert.AnError).Once()
+	require.ErrorIs(t, app.Run(srv), assert.AnError)
+	select {
+	case <-finished:
+	default:
+		t.Fatal("Run returned before the scheduled worker finished")
+	}
+}
+
+func testScheduledWorker(t *testing.T, name string, run func(context.Context) error) {
+	t.Helper()
+	worker.RegisterFunc(name, run)
+	config := fmt.Sprintf(`
+[jupiter.cron.worker]
+enable = true
+immediatelyRun = true
+stopTimeout = "2s"
+[jupiter.cron.worker.tasks.%s]
+spec = "@every 24h"
+`, name)
+	require.NoError(t, conf.LoadFromReader(strings.NewReader(config), toml.Unmarshal))
+	t.Cleanup(func() {
+		require.NoError(t, conf.LoadFromReader(strings.NewReader(""), toml.Unmarshal))
+	})
 }
 
 // TestApplication_startServers 测试启动服务器

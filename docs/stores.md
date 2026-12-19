@@ -174,7 +174,8 @@ DROP TABLE `users`;
 - 默认每次迁移在事务中执行；MySQL DDL 会隐式提交，建议 SQL 写法保持可重试（如 `IF NOT EXISTS`）。
 - 多数据源执行顺序：`migration:run` 按配置名升序依次执行，某个数据源失败立即停止，错误中包含失败数据源和未执行数据源列表；修复后重跑，已成功数据源会通过版本表自动跳过。`migration:status` 单库失败会标记该库错误并继续展示其他库，最后返回非零汇总错误。
 - 筛选名称按 `[jupiter.database.<name>]` 的 `<name>` 精确匹配，未知名称直接报错；旧写法 `--cmd=migration:run` 等价于不带筛选（全部数据源）。
-- `migration:run` 时 MySQL 自动启用 goose 表锁（`goose_lock` 表）、PostgreSQL 自动启用会话级 advisory lock 防止并发迁移（锁重试默认最长约 5 分钟）；`migration:status` 不加锁；SQLite 默认不启用锁。可通过 `migrationLock = false` 关闭。
+- `migration:run` 时 MySQL 默认启用 goose 表锁（`goose_lock` 表），PostgreSQL 默认启用会话级 advisory lock，SQLite 默认不启用锁。锁重试默认最长约 5 分钟，可通过 `migrationLock = false` 关闭锁。MySQL 业务连接池上限为 1 时，使用该连接池的 DSN 建立一个临时的双连接池供锁和迁移使用。
+- `migration:status` 只读取历史记录。历史表不存在时，所有 SQL 文件显示为 `pending`。MySQL DSN 需要设置 `parseTime=true` 以读取表锁租约和迁移执行时间。
 - 支持 `mysql`、`postgres`、`sqlite` 三种 GORM 方言。
 - 日志与状态输出包含配置名、方言、迁移目录：`database mysql (dialect=mysql, dir=database/mysql): 1 applied, 0 pending`。
 

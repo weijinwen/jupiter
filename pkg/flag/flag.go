@@ -93,11 +93,11 @@ func (fs *FlagSet) Parse() error {
 	}
 
 	// 解析子命令：命令行第一个非 flag 参数视为子命令，
-	// 其后连续的非 flag 参数视为子命令参数（如 run <task>）。
+	// 其余非 flag 参数视为子命令参数（如 run <task>）。
 	// 同时兼容子命令放在 flag 前后两种写法，并把 flag 参数还原后交给标准 flag 包解析。
 	fs.subcommand = ""
 	fs.subcommandArgs = nil
-	args, positional := fs.extractSubcommand(os.Args[1:])
+	args, positional, legacyArgs := fs.extractSubcommand(os.Args[1:])
 	if len(positional) > 0 {
 		fs.subcommand = positional[0]
 		fs.subcommandArgs = positional[1:]
@@ -105,6 +105,13 @@ func (fs *FlagSet) Parse() error {
 
 	if err := fs.FlagSet.Parse(args); err != nil {
 		return err
+	}
+	if len(legacyArgs) > 0 {
+		// 标准 FlagSet 在第一个位置参数处停止解析并保留原始尾部。
+		// 单独恢复 Args，避免把分隔符当成缺少值的 flag 的值。
+		if err := fs.FlagSet.Parse(append([]string{"--"}, legacyArgs...)); err != nil {
+			return err
+		}
 	}
 
 	visited := make(map[string]bool)
@@ -140,14 +147,20 @@ func (fs *FlagSet) Parse() error {
 
 // extractSubcommand 从命令行参数中拆出 flag 参数与非 flag 位置参数。
 // 需要区分带值 flag 与其后的值（如 --config config.toml），避免把值误判为子命令。
-func (fs *FlagSet) extractSubcommand(args []string) (flags []string, positional []string) {
+func (fs *FlagSet) extractSubcommand(args []string) (flags, positional, legacyArgs []string) {
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
 		if arg == "--" {
+			if legacyArgs == nil {
+				legacyArgs = args[i+1:]
+			}
 			positional = append(positional, args[i+1:]...)
 			break
 		}
 		if !strings.HasPrefix(arg, "-") || arg == "-" {
+			if legacyArgs == nil {
+				legacyArgs = args[i:]
+			}
 			positional = append(positional, arg)
 			continue
 		}
@@ -169,7 +182,7 @@ func (fs *FlagSet) extractSubcommand(args []string) (flags []string, positional 
 			flags = append(flags, args[i])
 		}
 	}
-	return flags, positional
+	return flags, positional, legacyArgs
 }
 
 // Subcommand 返回解析到的子命令，无子命令时返回空字符串。
@@ -178,10 +191,10 @@ func Subcommand() string { return flagset.Subcommand() }
 // Subcommand 返回解析到的子命令，无子命令时返回空字符串。
 func (fs *FlagSet) Subcommand() string { return fs.subcommand }
 
-// SubcommandArgs 返回子命令后紧跟的非 flag 参数。
+// SubcommandArgs 返回子命令的所有位置参数。
 func SubcommandArgs() []string { return flagset.SubcommandArgs() }
 
-// SubcommandArgs 返回子命令后紧跟的非 flag 参数。
+// SubcommandArgs 返回子命令的所有位置参数。
 func (fs *FlagSet) SubcommandArgs() []string { return fs.subcommandArgs }
 
 // BoolE parses bool flag of the flagset with error returned.

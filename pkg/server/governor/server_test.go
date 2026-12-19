@@ -16,12 +16,12 @@ package governor
 
 import (
 	"context"
-	"io"
 	"net/http"
 	"net/http/httptest"
 	"testing"
 	"time"
 
+	"github.com/google/pprof/profile"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -72,26 +72,88 @@ func TestGovernorHealthRoute(t *testing.T) {
 	errCh := make(chan error, 1)
 	go func() { errCh <- s.Serve() }()
 
-	client := &http.Client{Timeout: time.Second}
-	var resp *http.Response
-	var err error
-	require.Eventually(t, func() bool {
-		resp, err = client.Get("http://" + s.listener.Addr().String() + "/health")
-		return err == nil
-	}, 3*time.Second, 50*time.Millisecond)
-	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
-	require.NoError(t, err)
-	assert.Equal(t, http.StatusOK, resp.StatusCode)
-	assert.Equal(t, "SUCCESS", string(body))
+	rec := httptest.NewRecorder()
+	s.Handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/health", nil))
+	assert.Equal(t, http.StatusOK, rec.Code)
+	assert.Equal(t, "SUCCESS", rec.Body.String())
 
-	assert.Eventually(t, func() bool {
-		return s.Stop() == nil
-	}, time.Second, 20*time.Millisecond)
+	require.NoError(t, s.Stop())
 	select {
-	case <-errCh:
+	case err := <-errCh:
+		require.NoError(t, err)
 	case <-time.After(3 * time.Second):
 		t.Fatal("Serve() did not return after Stop")
+	}
+}
+
+func TestGovernorKeepsManagementRoutesOnItsOwnMux(t *testing.T) {
+	server := (&Config{AuthToken: "test-token"}).Build()
+	cases := []struct {
+		method  string
+		path    string
+		status  int
+		content string
+	}{
+		{http.MethodGet, "/debug/pprof/", http.StatusOK, "Execution trace"},
+		{http.MethodGet, "/debug/pprof/cmdline", http.StatusOK, ""},
+		{http.MethodGet, "/debug/pprof/goroutine?debug=1", http.StatusOK, "goroutine profile:"},
+		{http.MethodGet, "/debug/pprof/symbol", http.StatusOK, "num_symbols: 1"},
+		{http.MethodGet, "/worker/tasks", http.StatusServiceUnavailable, "cron scheduler not started"},
+		{http.MethodGet, "/worker/logs", http.StatusServiceUnavailable, "cron scheduler not started"},
+		{http.MethodPost, "/worker/tasks/enable", http.StatusServiceUnavailable, "cron scheduler not started"},
+		{http.MethodPost, "/worker/tasks/run", http.StatusServiceUnavailable, "cron scheduler not started"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.method+" "+tc.path, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, nil)
+			rec := httptest.NewRecorder()
+			http.DefaultServeMux.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusNotFound, rec.Code)
+
+			rec = httptest.NewRecorder()
+			server.Handler.ServeHTTP(rec, req)
+			assert.Equal(t, http.StatusUnauthorized, rec.Code)
+
+			req.Header.Set("Authorization", "Bearer test-token")
+			rec = httptest.NewRecorder()
+			server.Handler.ServeHTTP(rec, req)
+			require.Equal(t, tc.status, rec.Code)
+			assert.Contains(t, rec.Body.String(), tc.content)
+		})
+	}
+}
+
+func TestGovernorProfileDownloads(t *testing.T) {
+	server := (&Config{AuthToken: "test-token"}).Build()
+	cases := []struct {
+		path     string
+		filename string
+	}{
+		{"/debug/pprof/heap", "heap"},
+		{"/debug/pprof/heap?seconds=1", "heap-delta"},
+		{"/debug/pprof/profile?seconds=1", "profile"},
+		{"/debug/pprof/trace?seconds=0.01", "trace"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.filename, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodGet, tc.path, nil)
+			req.Header.Set("Authorization", "Bearer test-token")
+			rec := httptest.NewRecorder()
+			server.Handler.ServeHTTP(rec, req)
+
+			require.Equal(t, http.StatusOK, rec.Code)
+			assert.Equal(t, "application/octet-stream", rec.Header().Get("Content-Type"))
+			assert.Contains(t, rec.Header().Get("Content-Disposition"), tc.filename)
+			if tc.filename == "trace" {
+				assert.Contains(t, rec.Body.String(), "trace")
+			} else {
+				p, err := profile.Parse(rec.Body)
+				require.NoError(t, err)
+				if tc.filename == "heap-delta" {
+					assert.Greater(t, p.DurationNanos, int64(0))
+				}
+			}
+		})
 	}
 }
 
