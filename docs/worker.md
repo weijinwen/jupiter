@@ -1,10 +1,10 @@
 # Worker 命令执行模块
 
-本文档介绍 Jupiter 框架的 Worker 模块，用于执行一次性命令行任务。
+本文档介绍 Jupiter 框架的 Worker 模块，既支持一次性命令行任务，也支持常驻内存的 cron 定时调度。
 
 ## 概述
 
-Worker 模块采用**命令模式（Command Pattern）**设计，允许开发者注册可执行的命令，并通过命令行参数触发执行。主要用于数据迁移、定时任务、数据清理等一次性任务场景。
+Worker 模块采用**命令模式（Command Pattern）**设计，允许开发者注册可执行的命令，并通过命令行参数触发执行。主要用于数据迁移、定时任务、数据清理等一次性任务场景；此外，注册的命令还可以通过 `[jupiter.cron.worker]` 配置在应用进程内常驻调度（见[常驻内存调度](#常驻内存调度)）。
 
 ## 核心概念
 
@@ -233,7 +233,9 @@ func main() {
 }
 ```
 
-### 2. 定时任务替代方案
+### 2. 定时任务
+
+注册清理任务与报表任务后，既可以用外部 crontab 触发一次性命令，也可以开启常驻内存调度：
 
 ```go
 func main() {
@@ -258,12 +260,28 @@ func main() {
 }
 ```
 
-通过 cron 定时调用：
+方式一：外部 crontab 调用一次性命令
 ```bash
 # 添加到 crontab
 0 2 * * * cd /app && ./myapp --config=config.toml --cmd=cleanup-logs
 0 6 * * * cd /app && ./myapp --config=config.toml --cmd=generate-report
 ```
+
+方式二：常驻内存调度（见下节）。代码里用 `worker.RegisterResident` 标注常驻任务与默认表达式：
+
+```go
+worker.RegisterResident(&CleanupLogsCommand{}, "0 2 * * *")
+worker.RegisterResident(&GenerateReportCommand{}, "0 6 * * *")
+```
+
+然后在 `config.toml` 中打开总开关即可，不需要逐个任务写配置：
+
+```toml
+[jupiter.cron.worker]
+    enable = true
+```
+
+如需覆盖某个任务的表达式或超时，再加对应 `[jupiter.cron.worker.tasks.<任务名>]` 条目。
 
 ### 3. 数据库维护
 
@@ -274,6 +292,135 @@ app.RegisterWorker("optimize-db", func(ctx context.Context) error {
 })
 ```
 
+## 常驻内存调度
+
+除一次性命令外，Worker 还支持在应用进程内常驻调度已注册的命令。调度器基于 `github.com/robfig/cron/v3`，由 `Application.Run()` 自动启停，无需额外入口。
+
+### 配置
+
+常驻任务有两个来源，调度器启动时合并：
+
+1. **代码注册**：用 `worker.RegisterResident(cmd, spec)` 在注册处标注常驻任务与默认表达式，一次性的继续用 `worker.Register(cmd)`；
+2. **配置 `tasks.*`**：TOML 中的 `[jupiter.cron.worker.tasks.<命令名>]`，可选地覆盖代码默认值或补充一次性命令为常驻。
+
+```go
+// 常驻任务：代码写默认 spec，任务多时 TOML 可以完全不写
+worker.RegisterResident(&handler.AiPrintPollCommand{}, "@every 10s")
+worker.RegisterResident(&handler.AiPrintQueryCommand{}, "*/1 * * * *")
+
+// 一次性任务：只能用 run <任务名> 触发
+worker.Register(&handler.DetailsSyncToSearchCommand{})
+```
+
+```toml
+[jupiter.cron.worker]
+    enable = true            # 是否启用常驻调度，默认 false
+    withSeconds = false      # true 时 cron 表达式按 6 段（含秒）解析，默认 5 段；@every 不受影响
+    immediatelyRun = false   # true 时调度器启动后异步立即触发每个启用任务一次
+    stopTimeout = "10s"      # 可选，停止时等待在跑任务的上限，默认 10s
+
+# 可选：覆盖代码注册的常驻任务
+[jupiter.cron.worker.tasks.aiPrintPoll]
+    spec = "*/1 * * * *"     # 非空才覆盖代码默认 spec；留空回退代码默认
+    enable = true            # 任务级开关，未配置视为 true；false 可单独关闭该任务
+    concurrent = false       # 默认 false：上次未结束则跳过本次触发；true 允许同一任务并发执行
+    timeout = "5m"           # 可选，单次执行超时；不配置则不限制
+
+# 兼容旧写法：一次性命令也可以通过 TOML 补充为常驻任务
+[jupiter.cron.worker.tasks.cleanup-logs]
+    spec = "0 2 * * *"
+```
+
+**合并规则**（`Scheduler.Start` 内完成）：
+
+- 代码 `RegisterResident` 注册的常驻任务在全局 `enable = true` 时自动生效，不需要 TOML 条目；任务级默认启用、`concurrent = false`、`timeout = 0`。
+- TOML 与代码同名时按**字段级合并**：`spec` 非空才覆盖代码默认，否则回退代码 spec；`timeout`、`concurrent` 写了才覆盖；`enable = false` 单独关闭该任务。
+- TOML 有、但代码用 `Register` 注册为一次性的命令，仍按旧行为视为常驻任务（spec 只认 TOML）。
+- 同名命令后注册的覆盖前面的：`Register` 会清除常驻标记，`RegisterResident` 会设置/更新常驻标记；`RegisterResident(cmd, "")` 等同一次性命令。
+- 直接构造 `SchedulerConfig.Tasks` 传参时行为一致：与代码注册的常驻任务同名字段级合并，无同名时作为纯 TOML 条目。
+
+### 行为说明
+
+- **启动条件**：`enable = true` 且本次不是一次性命令模式（`run <task>`、`migration:*` 或 `--cmd`）时才会启动；执行一次性命令时一律不启动调度器。
+- **表达式**：默认 5 段 cron（`分 时 日 月 周`），`withSeconds = true` 时按 6 段（`秒 分 时 日 月 周`）解析；`@every 10s` 始终可用（注意 `@every` 最小粒度为 1 秒，小于 1 秒会向上取整）。
+- **并发**：同一任务默认串行，上一次未结束时下一次触发被跳过并记日志；`concurrent = true` 放开。
+- **异常处理**：任务执行 panic 会被 recover 并记录堆栈；非法配置（未注册的命令名、空 `spec`、非法表达式）只记 Error 日志并跳过该项，不影响其余任务，也不阻塞启动。
+- **停止**：收到 SIGINT/SIGTERM 时不再触发新任务，取消在跑任务的上下文，最多等待 `stopTimeout` 后退出，超时记 Warn 日志。
+- **未实现字段**：旧配置中的 `distributedTask`、`waitLockTime`、`concurrentDelay` 暂未实现，会被忽略且不报错（多实例部署时每个实例都会各自调度，需要外部保证不重复执行）。
+
+### 编程接口
+
+除自动启停外，也可以直接创建 `worker.Scheduler` 供测试或自定义入口使用：
+
+```go
+s := worker.NewScheduler(&worker.SchedulerConfig{
+    Enable: true,
+    Tasks: map[string]worker.TaskConfig{
+        "cleanup-logs": {Spec: "@every 1h", Timeout: 5 * time.Minute},
+    },
+})
+if err := s.Start(); err != nil {
+    // 处理启动失败
+}
+defer s.Stop()
+```
+
+- `NewScheduler(cfg *SchedulerConfig) *Scheduler`：创建调度器，不启动。
+- `Start() error`：注册并启动任务；重复启动或停止后再启动返回错误。
+- `Stop()`：停止调度并等待在跑任务（最多 `StopTimeout`）。
+- `SchedulerConfigFromConf() *SchedulerConfig`：从 `[jupiter.cron.worker]` 读取配置。
+- `DefaultScheduler() *Scheduler`：返回生命周期钩子创建的全局调度器（未启动时为 `nil`）。
+- `Tasks() []TaskInfo`：列出全部已注册命令、类型、启用状态、spec、来源与上次执行结果。
+- `SetEnabled(name string, enabled bool) error`：开启/关闭可调度的常驻任务，立即生效。
+- `RunOnce(name string) error`：手动触发任意已注册命令一次（异步，立即返回）。
+- `Logs(ctx, LogQuery)`：分页查询任务执行日志。
+
+## 日志存储与任务管理
+
+配置 `store` 后，调度器会把每次执行写入数据库，并暴露 governor 管理端点查看任务与启停。未配置 `store` 时自动降级为内存态：不建表、不落库，启停状态仅当前进程有效，日志只写文件。
+
+### 配置
+
+```toml
+[jupiter.cron.worker]
+    enable = true
+    store = "wechat"        # 复用 [jupiter.database.wechat] 连接，留空则不落库
+    tablePrefix = "m_"      # 可选，表名前缀，默认 m_
+```
+
+启动时自动创建两张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
+
+- `<prefix>worker_task_logs`：执行日志，字段 `id, task, status, trigger_type, start_at, end_at, duration_ms, error, create_at`。
+- `<prefix>worker_task_states`：任务启停状态，字段 `id, task, enabled, update_at`（`task` 唯一）。
+
+日志记录粒度：每次执行一条，`status` 取 `success` / `failed` / `panic` / `timeout` / `skipped`（并发跳过也记录）；`trigger_type` 取 `cron` / `immediately` / `manual`。
+
+启停状态优先级：数据库状态 > 代码/TOML 默认值，重启后保持；通过接口启停时立即生效（运行中增删 cron entry）。
+
+### governor 管理端点
+
+端点注册在 governor 端口（默认 9092），按敏感端点保护：配置了 `authToken` 时需 `Authorization: Bearer <token>`，未配置时仅允许本机 loopback 访问。
+
+```bash
+# 任务列表（全部命令，含类型、启用状态、spec、来源、上次执行结果）
+curl 'http://127.0.0.1:9092/worker/tasks'
+
+# 执行日志（分页 + 按任务/状态/时间筛选，start/end 为 Unix 秒）
+curl 'http://127.0.0.1:9092/worker/logs?task=aiPrintPoll&status=failed&page=1&pageSize=20'
+
+# 开启/关闭常驻任务（立即生效并持久化）
+curl -X POST 'http://127.0.0.1:9092/worker/tasks/enable' \
+    -H 'Content-Type: application/json' \
+    -d '{"task":"aiPrintPoll","enabled":false}'
+
+# 手动触发任意已注册命令一次（异步执行，遵循并发跳过规则）
+curl -X POST 'http://127.0.0.1:9092/worker/tasks/run' \
+    -H 'Content-Type: application/json' \
+    -d '{"task":"aiPrintPoll"}'
+```
+
+任务列表中的 `type`：`resident` 表示可常驻调度（`RegisterResident` 注册或 TOML `tasks.*` 配置），`oneshot` 表示一次性命令；`source` 为 `code` / `toml` / `code+toml`，标明配置来源。只有 `resident` 类型可启停，一次性命令只能手动触发。
+
 ## 注意事项
 
 1. **命令执行完成后会退出程序**：命令在 `Run()` 的 `Stage_BeforeRun` 钩子中执行，成功调用 `os.Exit(0)`、失败调用 `os.Exit(1)`，会跳过后续 `Stage_AfterStop` 等清理流程（`app.clean()` 也不会执行），仅用于一次性任务
@@ -281,6 +428,9 @@ app.RegisterWorker("optimize-db", func(ctx context.Context) error {
 3. **命令名称唯一**，后注册的同名命令会覆盖之前的
 4. **超时时间从命令开始执行（`Stage_BeforeRun` 钩子执行）时开始计算**：`conf.OnLoaded` 阶段只解析 `--cmd-timeout`（格式错误时回落到默认 30m），真正创建 `context.WithTimeout` 是命令即将执行时
 5. **命令执行依赖配置加载触发 `OnLoaded`**，命令行请携带 `--config=...`
+6. **常驻调度与一次性命令互斥**：本次以 `run <task>`、`migration:*` 或 `--cmd` 方式启动时不会启动常驻调度器；常驻调度器停止时不会调用 `os.Exit`，走正常优雅停止流程
+7. **任务日志存储需先配置 `store`**：`store` 指定的 gorm 数据源必须已初始化（应用里 `gorm.StdConfig(name).MustSingleton()` 之后才存在），否则调度器启动时记 Error 并降级为内存态，不阻塞启动
+8. **启停状态持久化**：配置 `store` 后，通过管理接口关闭的任务在重启后保持关闭（数据库状态优先于代码/TOML 默认值）；未配置 `store` 时启停状态仅当前进程有效
 
 ## 完整示例
 

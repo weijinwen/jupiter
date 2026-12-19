@@ -1,0 +1,330 @@
+// Copyright 2022 Douyu
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+package worker
+
+import (
+	"context"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/weijinwen/jupiter/pkg/core/constant"
+	"github.com/weijinwen/jupiter/pkg/core/singleton"
+	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+)
+
+// 任务执行状态
+const (
+	// TaskStatusSuccess 执行成功
+	TaskStatusSuccess = "success"
+	// TaskStatusFailed 执行失败
+	TaskStatusFailed = "failed"
+	// TaskStatusPanic 执行 panic
+	TaskStatusPanic = "panic"
+	// TaskStatusTimeout 执行超时
+	TaskStatusTimeout = "timeout"
+	// TaskStatusSkipped 上次未结束，本次触发被跳过
+	TaskStatusSkipped = "skipped"
+)
+
+// 任务触发来源
+const (
+	// TaskTriggerCron 由 cron 表达式到点触发
+	TaskTriggerCron = "cron"
+	// TaskTriggerImmediately 调度器启动时立即触发
+	TaskTriggerImmediately = "immediately"
+	// TaskTriggerManual 通过管理接口手动触发
+	TaskTriggerManual = "manual"
+)
+
+// TaskLog 一次任务执行的日志记录
+type TaskLog struct {
+	ID         uint64 `json:"id" gorm:"column:id;primaryKey;autoIncrement"`
+	Task       string `json:"task" gorm:"column:task"`
+	Status     string `json:"status" gorm:"column:status"`
+	Trigger    string `json:"trigger" gorm:"column:trigger_type"`
+	StartAt    int64  `json:"start_at" gorm:"column:start_at"`
+	EndAt      int64  `json:"end_at" gorm:"column:end_at"`
+	DurationMs int64  `json:"duration_ms" gorm:"column:duration_ms"`
+	Error      string `json:"error" gorm:"column:error"`
+	CreateAt   int64  `json:"create_at" gorm:"column:create_at"`
+}
+
+// TaskState 任务启停状态的持久化记录
+type TaskState struct {
+	ID       uint64 `gorm:"column:id;primaryKey;autoIncrement"`
+	Task     string `gorm:"column:task"`
+	Enabled  int8   `gorm:"column:enabled"`
+	UpdateAt int64  `gorm:"column:update_at"`
+}
+
+// LogQuery 任务执行日志查询条件
+type LogQuery struct {
+	// Task 按任务名过滤
+	Task string
+	// Status 按执行状态过滤
+	Status string
+	// StartAt 开始时间下限（Unix 秒，含）
+	StartAt int64
+	// EndAt 结束时间上限（Unix 秒，含）
+	EndAt int64
+	// Page 页码，从 1 开始
+	Page int
+	// PageSize 每页条数，默认 20，最大 200
+	PageSize int
+}
+
+// normalize 标准化分页参数
+func (q LogQuery) normalize() LogQuery {
+	if q.Page < 1 {
+		q.Page = 1
+	}
+	if q.PageSize <= 0 {
+		q.PageSize = 20
+	} else if q.PageSize > 200 {
+		q.PageSize = 200
+	}
+	return q
+}
+
+// taskStore 任务日志与启停状态的 gorm 存储。
+// 通过 singleton 复用已初始化的数据源，避免 worker 反向依赖 pkg/store/gorm。
+type taskStore struct {
+	db         *gorm.DB
+	logTable   string
+	stateTable string
+}
+
+// newTaskStore 按数据源名创建存储，并自动建表。
+// name 为 [jupiter.database.<name>] 的配置名。
+func newTaskStore(name, tablePrefix string) (*taskStore, error) {
+	key := constant.ConfigKey("database." + name)
+	val, ok := singleton.Load(constant.ModuleStoreGorm, key)
+	if !ok || val == nil {
+		return nil, fmt.Errorf("gorm datasource %q is not initialized", key)
+	}
+	db, ok := val.(*gorm.DB)
+	if !ok || db == nil {
+		return nil, fmt.Errorf("gorm datasource %q has unexpected type", key)
+	}
+
+	prefix := sanitizeIdentifier(tablePrefix)
+	if prefix == "" {
+		prefix = "m_"
+	}
+	store := &taskStore{
+		db:         db,
+		logTable:   prefix + "worker_task_logs",
+		stateTable: prefix + "worker_task_states",
+	}
+	if err := store.migrate(); err != nil {
+		return nil, err
+	}
+	return store, nil
+}
+
+// sanitizeIdentifier 只保留字母、数字与下划线，避免表名注入
+func sanitizeIdentifier(name string) string {
+	var b strings.Builder
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9', r == '_':
+			b.WriteRune(r)
+		}
+	}
+	return b.String()
+}
+
+// quote 按数据库方言给标识符加引号
+func (t *taskStore) quote(name string) string {
+	if t.db.Dialector.Name() == "mysql" {
+		return "`" + name + "`"
+	}
+	return `"` + name + `"`
+}
+
+// migrate 自动创建日志表与状态表（CREATE TABLE IF NOT EXISTS），支持 MySQL/PostgreSQL/SQLite
+func (t *taskStore) migrate() error {
+	dialect := t.db.Dialector.Name()
+	logTable := t.quote(t.logTable)
+	stateTable := t.quote(t.stateTable)
+
+	var stmts []string
+	switch dialect {
+	case "mysql":
+		stmts = []string{
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+  `+"`id`"+` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+  `+"`task`"+` varchar(128) NOT NULL DEFAULT '' COMMENT '任务名',
+  `+"`status`"+` varchar(16) NOT NULL DEFAULT '' COMMENT '执行状态: success/failed/panic/timeout/skipped',
+  `+"`trigger_type`"+` varchar(16) NOT NULL DEFAULT '' COMMENT '触发来源: cron/immediately/manual',
+  `+"`start_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '开始时间',
+  `+"`end_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '结束时间',
+  `+"`duration_ms`"+` bigint NOT NULL DEFAULT 0 COMMENT '耗时(毫秒)',
+  `+"`error`"+` text COMMENT '错误信息',
+  `+"`create_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '创建时间',
+  PRIMARY KEY (`+"`id`"+`),
+  KEY `+"`idx_task_create`"+` (`+"`task`"+`,`+"`create_at`"+`),
+  KEY `+"`idx_create_at`"+` (`+"`create_at`"+`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='定时任务执行日志'`, logTable),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+  `+"`id`"+` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+  `+"`task`"+` varchar(128) NOT NULL DEFAULT '' COMMENT '任务名',
+  `+"`enabled`"+` tinyint NOT NULL DEFAULT 0 COMMENT '是否启用: 0=关闭,1=开启',
+  `+"`update_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '更新时间',
+  PRIMARY KEY (`+"`id`"+`),
+  UNIQUE KEY `+"`uk_task`"+` (`+"`task`"+`)
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='定时任务启停状态'`, stateTable),
+		}
+	case "postgres":
+		stmts = []string{
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+  "id" BIGSERIAL PRIMARY KEY,
+  "task" VARCHAR(128) NOT NULL DEFAULT '',
+  "status" VARCHAR(16) NOT NULL DEFAULT '',
+  "trigger_type" VARCHAR(16) NOT NULL DEFAULT '',
+  "start_at" BIGINT NOT NULL DEFAULT 0,
+  "end_at" BIGINT NOT NULL DEFAULT 0,
+  "duration_ms" BIGINT NOT NULL DEFAULT 0,
+  "error" TEXT,
+  "create_at" BIGINT NOT NULL DEFAULT 0
+)`, logTable),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("task", "create_at")`,
+				t.quote(t.logTable+"_task_create_idx"), logTable),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("create_at")`,
+				t.quote(t.logTable+"_create_at_idx"), logTable),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+  "id" BIGSERIAL PRIMARY KEY,
+  "task" VARCHAR(128) NOT NULL DEFAULT '',
+  "enabled" SMALLINT NOT NULL DEFAULT 0,
+  "update_at" BIGINT NOT NULL DEFAULT 0,
+  UNIQUE ("task")
+)`, stateTable),
+		}
+	case "sqlite":
+		stmts = []string{
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "task" VARCHAR(128) NOT NULL DEFAULT '',
+  "status" VARCHAR(16) NOT NULL DEFAULT '',
+  "trigger_type" VARCHAR(16) NOT NULL DEFAULT '',
+  "start_at" BIGINT NOT NULL DEFAULT 0,
+  "end_at" BIGINT NOT NULL DEFAULT 0,
+  "duration_ms" BIGINT NOT NULL DEFAULT 0,
+  "error" TEXT,
+  "create_at" BIGINT NOT NULL DEFAULT 0
+)`, logTable),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("task", "create_at")`,
+				t.quote(t.logTable+"_task_create_idx"), logTable),
+			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("create_at")`,
+				t.quote(t.logTable+"_create_at_idx"), logTable),
+			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+  "id" INTEGER PRIMARY KEY AUTOINCREMENT,
+  "task" VARCHAR(128) NOT NULL DEFAULT '',
+  "enabled" INTEGER NOT NULL DEFAULT 0,
+  "update_at" BIGINT NOT NULL DEFAULT 0,
+  UNIQUE ("task")
+)`, stateTable),
+		}
+	default:
+		return fmt.Errorf("unsupported database dialect for worker task store: %s", dialect)
+	}
+
+	for _, stmt := range stmts {
+		if err := t.db.Exec(stmt).Error; err != nil {
+			return fmt.Errorf("create worker task table failed: %w", err)
+		}
+	}
+	return nil
+}
+
+// AppendLog 写入一条任务执行日志
+func (t *taskStore) AppendLog(ctx context.Context, log *TaskLog) error {
+	if log.CreateAt == 0 {
+		log.CreateAt = time.Now().Unix()
+	}
+	return t.db.WithContext(ctx).Table(t.logTable).Create(log).Error
+}
+
+// QueryLogs 分页查询任务执行日志（按 ID 倒序）
+func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64, error) {
+	q = q.normalize()
+	query := t.db.WithContext(ctx).Table(t.logTable)
+	if q.Task != "" {
+		query = query.Where("task = ?", q.Task)
+	}
+	if q.Status != "" {
+		query = query.Where("status = ?", q.Status)
+	}
+	if q.StartAt > 0 {
+		query = query.Where("create_at >= ?", q.StartAt)
+	}
+	if q.EndAt > 0 {
+		query = query.Where("create_at <= ?", q.EndAt)
+	}
+
+	var total int64
+	if err := query.Count(&total).Error; err != nil {
+		return nil, 0, err
+	}
+	if total == 0 {
+		return []TaskLog{}, 0, nil
+	}
+
+	logs := make([]TaskLog, 0, q.PageSize)
+	err := query.Order("id DESC").
+		Offset((q.Page - 1) * q.PageSize).
+		Limit(q.PageSize).
+		Scan(&logs).Error
+	if err != nil {
+		return nil, 0, err
+	}
+	return logs, total, nil
+}
+
+// LoadStates 读取所有任务的启停状态（任务名 → 是否启用）
+func (t *taskStore) LoadStates(ctx context.Context) (map[string]bool, error) {
+	rows := make([]TaskState, 0)
+	if err := t.db.WithContext(ctx).Table(t.stateTable).Find(&rows).Error; err != nil {
+		return nil, err
+	}
+	states := make(map[string]bool, len(rows))
+	for _, row := range rows {
+		states[row.Task] = row.Enabled == 1
+	}
+	return states, nil
+}
+
+// SaveState 保存任务启停状态（按任务名 upsert）
+func (t *taskStore) SaveState(ctx context.Context, task string, enabled bool) error {
+	row := TaskState{
+		Task:     task,
+		UpdateAt: time.Now().Unix(),
+	}
+	if enabled {
+		row.Enabled = 1
+	}
+	return t.db.WithContext(ctx).Table(t.stateTable).Clauses(clause.OnConflict{
+		Columns:   []clause.Column{{Name: "task"}},
+		DoUpdates: clause.Assignments(map[string]any{"enabled": row.Enabled, "update_at": row.UpdateAt}),
+	}).Create(&row).Error
+}
+
+// CleanupLogs 删除 create_at 早于 before 的执行日志
+func (t *taskStore) CleanupLogs(ctx context.Context, before int64) (int64, error) {
+	res := t.db.WithContext(ctx).Table(t.logTable).Where("create_at < ?", before).Delete(nil)
+	return res.RowsAffected, res.Error
+}

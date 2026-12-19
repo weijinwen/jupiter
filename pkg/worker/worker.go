@@ -28,7 +28,8 @@ import (
 var (
 	// 全局注册表
 	registry = &commandRegistry{
-		commands: make(map[string]Command),
+		commands:  make(map[string]Command),
+		residents: make(map[string]string),
 	}
 )
 
@@ -55,13 +56,46 @@ func (f CommandFunc) Run(ctx context.Context) error {
 type commandRegistry struct {
 	mu       sync.RWMutex
 	commands map[string]Command
+	// residents 记录常驻调度命令的默认 cron 表达式（命令名 → spec）
+	residents map[string]string
 }
 
-// Register 注册命令（支持重复注册，后面的覆盖前面的）
+// Register 注册命令（支持重复注册，后面的覆盖前面的）。
+// 同名命令再次注册为一次性命令时会清除之前的常驻标记。
 func (r *commandRegistry) Register(cmd Command) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.commands[cmd.Name()] = cmd
+	name := cmd.Name()
+	r.commands[name] = cmd
+	delete(r.residents, name)
+}
+
+// RegisterResident 注册常驻内存调度的命令，spec 为默认的 cron 表达式或 @every。
+// spec 为空时等同注册为一次性命令；同名命令后注册的覆盖前面的。
+func (r *commandRegistry) RegisterResident(cmd Command, spec string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	name := cmd.Name()
+	r.commands[name] = cmd
+	if spec == "" {
+		delete(r.residents, name)
+		return
+	}
+	if r.residents == nil {
+		r.residents = make(map[string]string)
+	}
+	r.residents[name] = spec
+}
+
+// residentSpecs 返回常驻调度命令的默认 spec 副本
+func (r *commandRegistry) residentSpecs() map[string]string {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	specs := make(map[string]string, len(r.residents))
+	for name, spec := range r.residents {
+		specs[name] = spec
+	}
+	return specs
 }
 
 // RegisterFunc 注册函数命令
@@ -138,6 +172,14 @@ func (c *namedCommand) Run(ctx context.Context) error {
 // Register 注册命令（包级快捷函数）
 func Register(cmd Command) {
 	registry.Register(cmd)
+}
+
+// RegisterResident 注册常驻内存调度的命令，spec 为默认的 cron 表达式或 @every。
+// 配置 [jupiter.cron.worker] enable = true 时，注册的常驻任务会自动被调度；
+// TOML 中同名 tasks.<命令名> 可覆盖 spec/timeout/concurrent/enable。
+// spec 为空时等同注册为一次性命令。
+func RegisterResident(cmd Command, spec string) {
+	registry.RegisterResident(cmd, spec)
 }
 
 // RegisterFunc 注册函数命令

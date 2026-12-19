@@ -224,7 +224,7 @@ lruCache := xgolanglru.New[string, any](&xgolanglru.Config{
 
 ### Worker 命令
 
-Worker 组件用于注册并执行一次性命令（如初始化数据、迁移脚本），并非异步任务队列：
+Worker 组件用于注册并执行命令（如初始化数据、迁移脚本），支持一次性命令行执行与常驻内存的 cron 定时调度，并非异步任务队列：
 
 ```go
 // 注册函数命令
@@ -236,6 +236,8 @@ worker.RegisterFunc("seed-user", func(ctx context.Context) error {
 // 启动时通过命令行执行：
 // go run main.go --config=config.toml --cmd=seed-user --cmd-timeout=10m
 ```
+
+开启 `[jupiter.cron.worker]` 的 `enable = true` 后，已注册命令可按 `tasks.<命令名>.spec` 配置在 `Application.Run()` 中常驻调度，详见 [Worker 命令执行](./worker.md#常驻内存调度)。
 
 ## 配置系统
 

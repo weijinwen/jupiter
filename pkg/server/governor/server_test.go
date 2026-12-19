@@ -116,6 +116,11 @@ func TestGovernorSensitiveAuth(t *testing.T) {
 		{name: "configs with token no header", token: "secret", path: "/configs", remoteAddr: "127.0.0.1:1234", wantCode: http.StatusUnauthorized},
 		{name: "configs with wrong token", token: "secret", path: "/configs", remoteAddr: "127.0.0.1:1234", auth: "Bearer wrong", wantCode: http.StatusUnauthorized},
 		{name: "configs with valid token", token: "secret", path: "/debug/env", remoteAddr: "192.0.2.10:1234", auth: "Bearer secret", wantCode: http.StatusOK},
+		{name: "worker tasks loopback without token", path: "/worker/tasks", remoteAddr: "127.0.0.1:1234", wantCode: http.StatusOK},
+		{name: "worker tasks remote without token", path: "/worker/tasks", remoteAddr: "192.0.2.10:1234", wantCode: http.StatusForbidden},
+		{name: "worker logs remote without token", path: "/worker/logs", remoteAddr: "192.0.2.10:1234", wantCode: http.StatusForbidden},
+		{name: "worker enable with token no header", token: "secret", path: "/worker/tasks/enable", remoteAddr: "127.0.0.1:1234", wantCode: http.StatusUnauthorized},
+		{name: "worker run with valid token", token: "secret", path: "/worker/tasks/run", remoteAddr: "192.0.2.10:1234", auth: "Bearer secret", wantCode: http.StatusOK},
 	}
 
 	for _, tc := range cases {

@@ -24,7 +24,10 @@ func (c *testCommand) Run(ctx context.Context) error { return c.fn(ctx) }
 func resetRegistry(t *testing.T) {
 	t.Helper()
 	old := registry
-	registry = &commandRegistry{commands: make(map[string]Command)}
+	registry = &commandRegistry{
+		commands:  make(map[string]Command),
+		residents: make(map[string]string),
+	}
 	t.Cleanup(func() { registry = old })
 }
 
