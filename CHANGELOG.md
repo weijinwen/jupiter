@@ -1,5 +1,68 @@
 # Changelog
 
+## [v1.9.2] - 2026-12-20
+
+> 对比范围：`v1.9.1..v1.9.2`（功能提交 `33b7189`：`8 files changed, 428 insertions(+), 103 deletions(-)`；另含本次 CHANGELOG 更新提交）
+
+### 行为变更与升级注意
+
+- **任一 server 出错时整体停机**：以前只要一个 server 的 `Serve` 返回错误、而其他 server 仍在运行，进程就会挂住，hook 也不执行。现在 `Run` 会自动优雅停止其余 server，执行 `BeforeStop`/`AfterStop` 后再返回原错误（`33b7189`）。
+- **`Stop`/`GracefulStop` 返回停止错误**：由原来永远返回 `nil`，改为返回各 server 停止错误的 `errors.Join` 汇总（错误信息带 server 名）；重复调用返回首次停机结果（`33b7189`）。
+- **停机后再调用 `Run` 返回 `ErrStopped`**，不再启动 server（`33b7189`）。
+- **`Startup` 返回参数解析错误**，且解析失败时不执行传入的 `fns`（`33b7189`）。
+
+### 核心新特性
+
+- **`Application.GracefulStopTimeout`**：可配置信号（SIGINT/SIGTERM）与 server 异常触发的优雅停机超时，零值保持原 3s（`33b7189`）。
+- **零值 `Application` 可安全使用**：内部字段惰性初始化，`&Application{}` 直接调用 `Serve`/`Run`/`Stop`/`GracefulStop` 不再 nil panic；`WithDisable(DisableParserFlag)` 可在 `Startup` 前对零值实例生效（原写法写 nil map 会 panic）（`33b7189`）。
+
+### 缺陷修复
+
+- 修复 `Run` 在停机期间收到 server 错误时提前返回、导致 `AfterStop` 清理（如 gorm 关库、日志刷盘）被截断的问题（`33b7189`）。
+- 修复 `Stop`/`GracefulStop` 遍历 server 列表与并发 `Serve` 之间的 data race（`33b7189`）。
+- `os.Hostname()` 失败时回落 `$HOSTNAME` / `"unknown"`，不再在包 `init` 阶段 panic（`33b7189`）。
+- "start server" 日志改为在 `Serve` 前即时打印，`Serve` 出错时单独记录 error 日志，不再在启动失败后仍延迟 1s 打印误导日志（`33b7189`）。
+
+### 文档
+
+- 同步更新 `docs/core.md`、`docs/flag.md`、`docs/servers.md`。
+
+### 完整提交列表
+
+- `33b7189` fix(application): 修复停机流程缺陷并加固零值安全、可配置停机超时
+- docs: 补充 v1.9.1 与 v1.9.2 发布说明（CHANGELOG.md）
+
+## [v1.9.1] - 2026-12-20
+
+> 对比范围：`v1.9.0..v1.9.1`（目标提交 `296f12c`，共 2 个提交，`24 files changed, 971 insertions(+), 201 deletions(-)`）
+
+### 行为变更与升级注意
+
+- **governor 改为白名单鉴权**：请求路径经 `path.Clean` 规范化后，仅 `/health` 公开；其余治理端点均需 `AuthToken` 或来自本机 loopback。`/configs`、`/debug/config`、`/debug/env` 默认将敏感键脱敏为 `***`（`296f12c`）。
+- **指标标签收敛**：`xgin`/`xhertz` 的 `AID` 请求头超过 64 字节或含 `[a-zA-Z0-9._-]` 以外字符时归为 `"invalid"`，非标准 HTTP Method 归为 `"OTHER"`（`296f12c`）。
+- **TLS 最低版本 1.2**：`xgin`/`xhertz` 证书与私钥须成对配置，并在 `net.Listen` 前完成校验加载，避免失败时泄漏端口（`296f12c`）。
+
+### 核心新特性
+
+- **`xgin` 新增 `Config.ReadHeaderTimeout`**（默认 `0` 保持兼容）：构造 `http.Server` 时按 `ReadHeaderTimeout` → `ReadTimeout` → `5s` 兜底，防御 Slowloris（`296f12c`）。
+- `xgin`/`xhertz` 的 `Info()` 支持 `ServiceAddress`；WebSocket 默认 `HandshakeTimeout: 10s`、`ReadLimit: 1 MiB`（`296f12c`）。
+
+### 安全边界与缺陷修复
+
+- **governor**：`Config` 打印时脱敏 `AuthToken`；路由表加锁；profiling 采样时长上限 `300s`，符号查询请求体上限 `1 MiB`、响应上限 `4 MiB`；统一 `Content-Type`；`stats` 支持 context 取消（`296f12c`）。
+- **xgin/xhertz**：补齐 server 生命周期同步（`started`/`stopped`/`stopOnce`）；对全局 gin mode/writer 与 Hertz `hlog` 加锁；配置快照与 nil logger 兜底；`isBrokenPipe` 改用 `errors.Is`/`errors.As`；panic 堆栈改用 `debug.Stack()`；修正 `"Internal Server Errord"` 拼写（`296f12c`）。
+- `pkg/server/init.go` 仅在 `--host` 非空时输出日志（`296f12c`）。
+
+### 依赖与文档
+
+- `pkg/server` 移除对 `github.com/pkg/errors`、`jsoniter`、`io/ioutil` 的使用。
+- 同步更新 `docs/servers.md`；新增 v1.9.0 发布说明 `CHANGELOG.md`（`dbc3a15`）。
+
+### 完整提交列表
+
+- `dbc3a15` docs: 新增 v1.9.0 发布说明（CHANGELOG.md）
+- `296f12c` feat(server): 加固 governor/xgin/xhertz 安全边界、生命周期同步并优化配置与文档
+
 ## [v1.9.0] - 2026-12-20
 
 > 对比范围：`v1.8.1..v1.9.0`（目标提交 `9ad17b5`，共 9 个提交，`98 files changed, 10764 insertions(+), 1556 deletions(-)`）
