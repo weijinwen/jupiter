@@ -291,7 +291,7 @@ Governor 服务器通过 `governor.HandleFunc` 注册在自定义的 `governor.D
 - `/debug/stats`: 查看运行时统计信息（支持 pretty=true 格式化；结果缓存 1 秒）
 - `/metrics`: Prometheus 指标采集
 - `/routes`: 列出已注册的治理路由
-- `/worker/` 下的[任务管理端点](./worker.md#governor-管理端点)提供任务详情、实例心跳、运行列表、跨实例取消和实时日志、失败重试及执行统计。
+- `/worker/` 下的[任务管理端点](./worker.md#governor-管理端点)提供任务详情、配置变更审计（`GET /worker/tasks/changes`）、实例心跳、运行列表、跨实例取消和实时日志、失败重试及执行统计。
 - `/modInfo`: 查看 Go 构建模块信息（支持 pretty=true 格式化）
 - `/debug/pprof/`、`/debug/pprof/cmdline`、`/debug/pprof/profile`、`/debug/pprof/symbol`、`/debug/pprof/trace`: pprof 性能分析
 - `/debug/redis/stats`: 查看 Redis 连接池统计（由 `pkg/client/redis` 包自动注册）

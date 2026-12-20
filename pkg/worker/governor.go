@@ -180,7 +180,7 @@ func handleTaskEnable(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if err := s.UpdateTask(ctx, req.Task, TaskUpdate{Enabled: req.Enabled}); err != nil {
+	if err := s.UpdateTask(governorChange(ctx, r), req.Task, TaskUpdate{Enabled: req.Enabled}); err != nil {
 		writeTaskUpdateError(w, err)
 		return
 	}
@@ -220,7 +220,7 @@ func handleTaskUpdate(w http.ResponseWriter, r *http.Request) {
 		}
 		req.TaskUpdate.Timeout = &d
 	}
-	if err := s.UpdateTask(ctx, req.Task, req.TaskUpdate); err != nil {
+	if err := s.UpdateTask(governorChange(ctx, r), req.Task, req.TaskUpdate); err != nil {
 		writeTaskUpdateError(w, err)
 		return
 	}
@@ -293,7 +293,7 @@ func handleTaskReset(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
-	if err := s.ResetTask(ctx, req.Task); err != nil {
+	if err := s.ResetTask(governorChange(ctx, r), req.Task); err != nil {
 		writeTaskUpdateError(w, err)
 		return
 	}
@@ -341,6 +341,7 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 
 // RegisterGovernorHandlers registers worker management routes on the governor's mux.
 func RegisterGovernorHandlers(register func(string, http.HandlerFunc)) {
+	register("/worker/tasks/changes", manage(http.MethodGet, taskChanges))
 	register("/worker/tasks/detail", manage(http.MethodGet, taskDetail))
 	register("/worker/tasks/running", manage(http.MethodGet, runningTasks))
 	register("/worker/tasks/retry", manage(http.MethodPost, retryTask))

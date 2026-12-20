@@ -178,6 +178,7 @@ type taskStore struct {
 	stateTable    string
 	leaseTable    string
 	instanceTable string
+	changeTable   string
 }
 
 // newTaskStore 按数据源名创建存储，并自动建表。
@@ -207,6 +208,7 @@ func openTaskStore(name, tablePrefix, mode string) (*taskStore, error) {
 		stateTable:    prefix + "worker_task_states",
 		leaseTable:    prefix + "worker_task_leases",
 		instanceTable: prefix + "worker_instances",
+		changeTable:   prefix + "worker_task_changes",
 	}
 	var err error
 	switch mode {
@@ -367,6 +369,7 @@ func (t *taskStore) migrate() error {
 		hostname VARCHAR(128) NOT NULL, started_at BIGINT NOT NULL,
 		heartbeat_at BIGINT NOT NULL, stopped_at BIGINT NOT NULL DEFAULT 0
 	)`, t.quote(t.instanceTable)))
+	stmts = append(stmts, t.changeDDL())
 	for _, stmt := range stmts {
 		if err := t.db.Exec(stmt).Error; err != nil {
 			return fmt.Errorf("create worker task table failed: %w", err)
@@ -403,18 +406,19 @@ func (t *taskStore) migrate() error {
 	}
 	// 旧表补齐心跳字段后再建索引，避免每次巡检扫描所有历史日志。
 	migrator := t.db.Migrator()
-	for _, idx := range []struct{ suffix, mysql, columns string }{
-		{"_heartbeat_idx", "idx_status_heartbeat", "status, heartbeat_at"},
-		{"_run_id_idx", "idx_run_id", "run_id"},
-		{"_stop_idx", "idx_session_stop", "session_id, status, stop_requested"},
+	for _, idx := range []struct{ table, suffix, mysql, columns string }{
+		{t.logTable, "_heartbeat_idx", "idx_status_heartbeat", "status, heartbeat_at"},
+		{t.logTable, "_run_id_idx", "idx_run_id", "run_id"},
+		{t.logTable, "_stop_idx", "idx_session_stop", "session_id, status, stop_requested"},
+		{t.changeTable, "_task_idx", "idx_task_change", "task, id"},
 	} {
-		index := t.logTable + idx.suffix
+		index := idx.table + idx.suffix
 		if dialect == "mysql" {
 			index = idx.mysql
 		}
-		if !migrator.HasIndex(t.logTable, index) {
-			stmt := fmt.Sprintf("CREATE INDEX %s ON %s (%s)", t.quote(index), logTable, idx.columns)
-			if err := t.db.Exec(stmt).Error; err != nil && !migrator.HasIndex(t.logTable, index) {
+		if !migrator.HasIndex(idx.table, index) {
+			stmt := fmt.Sprintf("CREATE INDEX %s ON %s (%s)", t.quote(index), t.quote(idx.table), idx.columns)
+			if err := t.db.Exec(stmt).Error; err != nil && !migrator.HasIndex(idx.table, index) {
 				return fmt.Errorf("create worker index %s: %w", index, err)
 			}
 		}

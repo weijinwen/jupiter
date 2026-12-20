@@ -257,12 +257,14 @@ DROP TABLE `products`;
 
 文件生成使用 `migration:create <描述> <库名>`。指定版本升级、降级和接入已有库分别使用 `migration:up-to <版本> <库名>`、`migration:down-to <版本> <库名>`、`migration:baseline <版本> <库名>`。撤销最近一次迁移使用 `migration:rollback <库名>`。这五个命令均须指定单个数据库。降级会执行 Down，基线只登记版本和校验和，接入前需确认实际结构。
 
+使用 `migration:lint` 离线检查 SQL 风险，`migrationLint` 支持 `off`（默认）、`warn` 和 `block`。`migration:rollback-plan [版本] <库名>` 只读预览 Down。升级后新增 `_baseline` 和 `_dirty` 两张元数据表。遇到脏状态时应先停止并发发布，核查数据库并恢复到执行前状态，再按[恢复说明](../../../docs/stores.md#迁移中断与恢复)操作。
+
 写入命令使用 `<迁移历史表>_audit` 记录执行批次及结果。可通过 `migration:history batch=<批次号>` 跨库查询，详见[迁移命令、基线保护与批次审计](../../../docs/stores.md#迁移命令)。
 
 - 已执行的版本记录在 `goose_db_version` 表（或 `migrationTable` 指定表），再次执行会自动跳过。
 - 文件内支持多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`StatementBegin/StatementEnd` 等注解。
 - `migration:run` 时 MySQL 默认启用 goose 表锁（`goose_lock` 表），PostgreSQL 默认启用会话级 advisory lock，SQLite 默认不启用锁。MySQL 业务连接池上限为 1 时，使用该连接池的 DSN 建立一个临时的双连接池供锁和迁移使用。
-- `migration:status` 只读取历史记录。历史表不存在时，所有 SQL 文件显示为 `pending`。MySQL DSN 需要设置 `parseTime=true` 以读取表锁租约和迁移执行时间。
+- `migration:status` 只读取历史记录和保护标记。历史表不存在时，所有 SQL 文件显示为 `pending`。MySQL DSN 需要设置 `parseTime=true` 以读取表锁租约和迁移执行时间。
 - `migration:run` 按配置名升序执行，失败即停并在错误中列出未执行的数据源；`migration:status` 单库失败不阻塞其他数据源展示，最后返回非零汇总错误。
 - 未注册任何迁移（无 `AddSQLMigrations` 且无 `migrationDir` 配置）时，`migration:run` 返回 error 并以非 0 退出码结束；配置缺失或连接失败时返回 error 而不是 panic。
 - 支持 `os.DirFS` 或 `embed.FS` + `fs.Sub` 作为迁移文件系统。

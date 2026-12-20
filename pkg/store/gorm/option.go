@@ -121,6 +121,8 @@ type Config struct {
 	MigrationLock *bool `json:"migrationLock" toml:"migrationLock"`
 	// MigrationVerbose 是否输出每条 SQL 迁移日志，未配置时默认开启
 	MigrationVerbose *bool `json:"migrationVerbose" toml:"migrationVerbose"`
+	// MigrationLint 控制 SQL 风险检查，支持 off、warn、block。
+	MigrationLint string `json:"migrationLint" toml:"migrationLint"`
 	// MigrationAllowOutOfOrder 是否允许补跑版本号更早但尚未执行的迁移
 	MigrationAllowOutOfOrder bool `json:"migrationAllowOutOfOrder" toml:"migrationAllowOutOfOrder"`
 

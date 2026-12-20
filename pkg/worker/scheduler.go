@@ -32,7 +32,6 @@ import (
 	"github.com/weijinwen/jupiter/pkg/core/hooks"
 	"github.com/weijinwen/jupiter/pkg/xlog"
 	"go.uber.org/zap"
-	"gorm.io/gorm"
 )
 
 // defaultStopTimeout 调度器停止时等待在跑任务的默认上限
@@ -195,6 +194,8 @@ type Scheduler struct {
 	cron      *cron.Cron
 	entries   map[string]*scheduledTask
 	settings  map[string]TaskConfig
+	changes   []TaskChange
+	changeSeq uint64
 	running   map[string]int
 	active    map[string]*activeRun
 	// store 日志与调度设置存储。
@@ -771,6 +772,9 @@ func (s *Scheduler) ResetTask(ctx context.Context, name string) error {
 }
 
 func (s *Scheduler) changeTask(ctx context.Context, name string, update *TaskUpdate) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	if !s.config.Enable {
 		return errors.New("cron scheduler disabled")
 	}
@@ -788,15 +792,11 @@ func (s *Scheduler) changeTask(ctx context.Context, name string, update *TaskUpd
 		return errors.New("cron scheduler stopped")
 	}
 	started := s.started
-	previousSpec := task.Spec
-	previousDistributed := task.Distributed
+	before := task
 	if current, ok := s.settings[name]; ok {
-		previousSpec = current.Spec
-		previousDistributed = current.Distributed
-		if update != nil && s.store == nil {
-			task = current
-		}
+		before = current
 	}
+	previousSpec, previousDistributed := before.Spec, before.Distributed
 	if started {
 		s.wg.Add(1)
 		defer s.wg.Done()
@@ -818,66 +818,73 @@ func (s *Scheduler) changeTask(ctx context.Context, name string, update *TaskUpd
 	if initErr != nil && s.config.StoreFailurePolicy != "memory" {
 		return initErr
 	}
-	if store != nil && update != nil {
-		state, err := store.loadTask(ctx, name)
-		switch {
-		case err == nil:
-			task = state.apply(task)
-		case !errors.Is(err, gorm.ErrRecordNotFound):
-			return fmt.Errorf("%w: load settings: %w", errTaskStore, err)
-		}
-	}
-
-	if update != nil {
-		if update.Spec != nil {
-			task.Spec = strings.TrimSpace(*update.Spec)
-		}
-		if update.Enabled != nil {
-			enabled := *update.Enabled
-			task.Enable = &enabled
-		}
-		if update.Concurrent != nil {
-			task.Concurrent = *update.Concurrent
-		}
-		if update.Timeout != nil {
-			task.Timeout = *update.Timeout
-		}
-		if update.Distributed != nil {
-			task.Distributed = *update.Distributed
-		}
-		if update.DisplayName != nil {
-			task.DisplayName = strings.TrimSpace(*update.DisplayName)
-		}
-		if update.Description != nil {
-			task.Description = strings.TrimSpace(*update.Description)
-		}
-		if update.Group != nil {
-			task.Group = strings.TrimSpace(*update.Group)
-		}
-	}
-	if err := task.validatePolicy(); err != nil {
-		return err
-	}
-	if task.Distributed && (s.config.Store == "" || store == nil || s.config.StoreFailurePolicy == "memory") {
-		return errors.New("distributed tasks require store and cannot fall back to memory")
-	}
 	var schedule cron.Schedule
-	if task.enabled() || (update != nil && update.Spec != nil) {
-		var err error
-		schedule, err = parseTask(s.newParser(), task.Spec)
-		if err != nil {
-			return fmt.Errorf("task %s: %w", name, err)
+	defaults := task
+	apply := func(current TaskConfig, persistent bool) error {
+		if update != nil {
+			task = current
+			if update.Spec != nil {
+				task.Spec = strings.TrimSpace(*update.Spec)
+			}
+			if update.Enabled != nil {
+				enabled := *update.Enabled
+				task.Enable = &enabled
+			}
+			if update.Concurrent != nil {
+				task.Concurrent = *update.Concurrent
+			}
+			if update.Timeout != nil {
+				task.Timeout = *update.Timeout
+			}
+			if update.Distributed != nil {
+				task.Distributed = *update.Distributed
+			}
+			if update.DisplayName != nil {
+				task.DisplayName = strings.TrimSpace(*update.DisplayName)
+			}
+			if update.Description != nil {
+				task.Description = strings.TrimSpace(*update.Description)
+			}
+			if update.Group != nil {
+				task.Group = strings.TrimSpace(*update.Group)
+			}
 		}
-	}
+		if err := task.validatePolicy(); err != nil {
+			return err
+		}
+		if task.Distributed && (s.config.Store == "" || !persistent || s.config.StoreFailurePolicy == "memory") {
+			return errors.New("distributed tasks require store and cannot fall back to memory")
+		}
 
+		if task.enabled() || (update != nil && update.Spec != nil) {
+			var err error
+			schedule, err = parseTask(s.newParser(), task.Spec)
+			if err != nil {
+				return fmt.Errorf("task %s: %w", name, err)
+			}
+		}
+
+		return nil
+	}
+	change := s.newTaskChange(ctx, name, update)
 	if store != nil {
-		if err := store.saveTask(ctx, name, task, update); err != nil {
-			return fmt.Errorf("%w: save settings: %w", errTaskStore, err)
+		if err := store.changeSettings(ctx, defaults, &change, update, func(current TaskConfig) (TaskConfig, error) {
+			err := apply(current, true)
+			return task, err
+		}); err != nil {
+			return err
 		}
+	} else {
+		if err := apply(before, false); err != nil {
+			return err
+		}
+		change.setSnapshots(before, task)
 	}
-
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if store == nil {
+		s.rememberChange(change)
+	}
 	s.settings[name] = task
 	if !started || s.stopped {
 		return nil

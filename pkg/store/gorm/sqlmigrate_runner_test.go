@@ -30,6 +30,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	cfg "github.com/weijinwen/jupiter/pkg/conf"
+	"github.com/weijinwen/jupiter/pkg/core/constant"
+	"github.com/weijinwen/jupiter/pkg/core/singleton"
 	gormmysql "gorm.io/driver/mysql"
 )
 
@@ -65,6 +67,19 @@ func loadRawMigrationTestConfig(t *testing.T, content string) {
 	t.Helper()
 	require.NoError(t, cfg.LoadFromReader(strings.NewReader(content), toml.Unmarshal))
 	t.Cleanup(cfg.Reset)
+	// 同一进程重复运行迁移测试时，不能复用上轮已关闭的连接池。
+	databases, _ := cfg.Get(constant.ConfigKey("database")).(map[string]any)
+	for name := range databases {
+		key := constant.ConfigKey("database." + name)
+		old, _ := singleton.Load(constant.ModuleStoreGorm, key)
+		singleton.Store(constant.ModuleStoreGorm, key, nil)
+		t.Cleanup(func() {
+			if value, _ := singleton.Load(constant.ModuleStoreGorm, key); value != nil {
+				closeTestDB(t, value.(*DB))
+			}
+			singleton.Store(constant.ModuleStoreGorm, key, old)
+		})
+	}
 }
 
 func writeSQLMigration(t *testing.T, dir, name, content string) {

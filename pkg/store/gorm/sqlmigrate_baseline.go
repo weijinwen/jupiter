@@ -14,7 +14,11 @@ import (
 )
 
 // baseline 不调用 Up，不解析或执行文件中的业务语句。与 Goose 使用同样的锁和版本表。
-func (s *checksumStore) baseline(ctx context.Context, db *sql.DB) (retErr error) {
+func (s *checksumStore) baseline(ctx context.Context, db *sql.DB) error {
+	return s.withLockedConn(ctx, db, s.recordBaseline)
+}
+
+func (s *checksumStore) withLockedConn(ctx context.Context, db *sql.DB, run func(context.Context, *sql.Conn) error) (retErr error) {
 	conn, err := db.Conn(ctx)
 	if err != nil {
 		return err
@@ -43,7 +47,11 @@ func (s *checksumStore) baseline(ctx context.Context, db *sql.DB) (retErr error)
 			defer func() { retErr = errors.Join(retErr, locker.Unlock(context.WithoutCancel(ctx), db)) }()
 		}
 	}
-	_, err = s.Store.ListMigrations(ctx, conn)
+	return run(ctx, conn)
+}
+
+func (s *checksumStore) recordBaseline(ctx context.Context, conn *sql.Conn) error {
+	_, err := s.Store.ListMigrations(ctx, conn)
 	missing := isMissingMigrationTable(s.dialect, err)
 	if err != nil && !missing {
 		return err

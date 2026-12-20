@@ -141,6 +141,11 @@ func TestSQLMigrationNonTransactionalHistoryFailure(t *testing.T) {
 	var buf bytes.Buffer
 	require.NoError(t, WriteSQLMigrationPlan(t.Context(), &buf))
 	require.Contains(t, buf.String(), "[pending] 2_tweak.sql")
+	require.Contains(t, buf.String(), "dirty migration")
+	require.ErrorContains(t, RunSQLMigrations(t.Context()), "dirty migration")
+	var batch string
+	require.NoError(t, db.Raw("SELECT batch_id FROM goose_db_version_dirty").Row().Scan(&batch))
+	require.NoError(t, RepairSQLMigration(t.Context(), "metadata", 2, batch))
 	require.NoError(t, db.Exec("DROP TRIGGER reject_version").Error)
 	require.NoError(t, RunSQLMigrations(t.Context()))
 }
@@ -158,7 +163,7 @@ func TestSQLMigrationPlanRejectsEmptyHistory(t *testing.T) {
 }
 
 func TestSQLMigrationRestrictedToCLI(t *testing.T) {
-	for _, name := range []string{"migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
+	for _, name := range []string{"migration:lint", "migration:rollback-plan", "migration:repair", "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
 		"migration:rollback", "migration:up-to", "migration:down-to", "migration:baseline", "migration:history", "migration:version"} {
 		require.Contains(t, worker.List(), name)
 		s := worker.NewScheduler(&worker.SchedulerConfig{Enable: true, Tasks: map[string]worker.TaskConfig{name: {Spec: "0 0 1 1 *"}}})

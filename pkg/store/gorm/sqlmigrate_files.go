@@ -82,6 +82,7 @@ func CreateSQLMigration(name, description string) (string, error) {
 }
 
 type migrationFile struct {
+	nonTx    bool
 	version  int64
 	name     string
 	checksum string
@@ -194,7 +195,8 @@ func scanMigrationFiles(ctx context.Context, fsys fs.FS) ([]migrationFile, error
 		if err := validateDirectives(data); err != nil {
 			return nil, fmt.Errorf("%s: %w", name, err)
 		}
-		files = append(files, migrationFile{v, name, fmt.Sprintf("%x", sha256.Sum256(data))})
+		_, _, nonTx := migrationSections(data)
+		files = append(files, migrationFile{nonTx, v, name, fmt.Sprintf("%x", sha256.Sum256(data))})
 	}
 	if len(files) == 0 {
 		return nil, goose.ErrNoMigrations

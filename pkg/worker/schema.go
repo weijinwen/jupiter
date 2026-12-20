@@ -28,6 +28,7 @@ func (t *taskStore) validateSchema() error {
 		{t.stateTable, "id task enabled spec concurrent distributed timeout_ns display_name description task_group update_at", "task"},
 		{t.leaseTable, "task owner_id expires_at last_slot last_start", "task"},
 		{t.instanceTable, "session_id instance_id hostname started_at heartbeat_at stopped_at", "session_id"},
+		{t.changeTable, "id task action source actor peer instance_id session_id changed_at before_json after_json", "id"},
 	} {
 		rows, err := t.db.Raw("SELECT * FROM " + t.quote(spec.table) + " WHERE 1=0").Rows()
 		if err != nil {

@@ -55,6 +55,9 @@ func (s *checksumStore) audit(ctx context.Context, db database.DBTxConn, f migra
 	} else if s.target.change.command == "baseline" {
 		direction = "baseline"
 	}
+	if s.target.change.command == "repair" {
+		direction = "repair"
+	}
 	status, msg := "success", ""
 	if cause != nil {
 		status = "failed"
@@ -80,31 +83,6 @@ func (s *checksumStore) recordFailure(ctx context.Context, db *sql.DB, cause err
 		return errors.Join(cause, fmt.Errorf("write migration failure audit: %w", err))
 	}
 	return cause
-}
-
-func (s *checksumStore) checkBaseline(ctx context.Context, db database.DBTxConn) error {
-	// rollback 按实际执行次序撤销，不能把基线之后补跑的低版本当作基线。
-	query := "SELECT COALESCE(MAX(version_id),0) FROM " + s.auditTable() + " WHERE direction='baseline' AND status='success'"
-	var args []any
-	c := s.target.change
-	if c.command == "rollback" {
-		if len(s.target.applied) == 0 {
-			return goose.ErrNoNextVersion
-		}
-		query += " AND version_id=" + s.bind(1)
-		args = append(args, s.target.applied[0])
-	}
-	var floor int64
-	if err := db.QueryRowContext(ctx, query, args...).Scan(&floor); err != nil {
-		return err
-	}
-	if floor == 0 {
-		return nil
-	}
-	if c.command == "rollback" || c.version < floor {
-		return fmt.Errorf("cannot roll back baseline version %d", floor)
-	}
-	return nil
 }
 
 // WriteSQLMigrationVersion 按库输出最高已应用版本。未初始化的数据库显示 0。

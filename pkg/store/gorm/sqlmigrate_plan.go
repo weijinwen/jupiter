@@ -19,12 +19,15 @@ import (
 // 已有的历史版本没有原始文件可验证，保留为 unverified。
 type checksumStore struct {
 	database.Store
-	dialect goose.Dialect
-	table   string
-	files   map[int64]migrationFile
-	target  *sqlMigrationTarget
-	started time.Time
-	states  map[int64]string
+	dialect         goose.Dialect
+	table           string
+	files           map[int64]migrationFile
+	target          *sqlMigrationTarget
+	started         time.Time
+	states          map[int64]string
+	remaining       []migrationFile
+	armed           bool
+	protectionReady bool
 }
 
 // 触发器可以静默忽略写入。要求每次元数据变更恰好影响一行，否则回滚当前事务。
@@ -72,7 +75,14 @@ func (s *checksumStore) ensure(ctx context.Context, db database.DBTxConn) error 
 	if err != nil {
 		return err
 	}
-	return s.ensureAudit(ctx, db)
+	if err := s.ensureAudit(ctx, db); err != nil {
+		return err
+	}
+	if err := s.ensureProtection(ctx, db); err != nil {
+		return err
+	}
+	s.protectionReady = true
+	return nil
 }
 
 // 保留 Goose 对支持该能力的数据库的原生版本表探测。
@@ -131,9 +141,22 @@ func (s *checksumStore) writeMetadata(ctx context.Context, db database.DBTxConn,
 			return err
 		}
 	}
-	err := s.audit(ctx, db, file, time.Since(s.started), nil)
+	if s.target.change.command == "baseline" {
+		if _, err := meta.ExecContext(ctx, "INSERT INTO "+s.baselineTable()+" (version_id) VALUES ("+s.bind(1)+")", version); err != nil {
+			return err
+		}
+	}
+	if err := s.audit(ctx, db, file, time.Since(s.started), nil); err != nil {
+		return err
+	}
+	// MySQL DDL 可能隐式提交，最后才释放保护标记。
+	if s.target.change.command != "baseline" {
+		if err := s.advanceGuard(ctx, db, version); err != nil {
+			return err
+		}
+	}
 	s.started = time.Now()
-	return err
+	return nil
 }
 
 func (s *checksumStore) readChecksums(ctx context.Context, db database.DBTxConn) (map[int64]string, error) {
@@ -207,13 +230,16 @@ func (s *checksumStore) ListMigrations(ctx context.Context, db database.DBTxConn
 		return nil, err
 	}
 	// 预检之后若其他部署已修改历史，不能把 rollback 转而应用到别的版本。
-	if s.target.change.command != "run" && !slices.Equal(appliedVersions(history), s.target.applied) {
+	if !slices.Equal(appliedVersions(history), s.target.applied) {
 		return nil, errors.New("migration history changed after preflight")
 	}
 	if s.target.change.isDown() {
 		if err := s.checkBaseline(ctx, db); err != nil {
 			return nil, err
 		}
+	}
+	if err := s.startGuard(ctx, db); err != nil {
+		return nil, err
 	}
 	s.started = time.Now()
 	return history, nil
@@ -249,6 +275,15 @@ func planTarget(ctx context.Context, name string, w io.Writer) (*sqlMigrationTar
 	store, err := newChecksumStore(t, dialect)
 	if err != nil {
 		return nil, err
+	}
+	t.dirty, err = store.readDirty(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	if t.dirty != nil {
+		if _, err := fmt.Fprintf(w, "[%s] %v\n", name, t.dirty.err()); err != nil {
+			return nil, err
+		}
 	}
 	history, err := store.Store.ListMigrations(ctx, db)
 	if err != nil && !isMissingMigrationTable(dialect, err) {

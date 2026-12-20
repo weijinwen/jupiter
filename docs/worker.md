@@ -515,8 +515,8 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 | 模式 | 行为 |
 | --- | --- |
-| `auto`（默认，含空值） | 自动创建四张表，为旧表补充字段、创建索引。需要 DDL 权限。 |
-| `validate` | 只读检查四张表的必需列、日志表 `id` 唯一键、状态表和租约表的 `task` 唯一键、实例表 `session_id` 唯一键。不会修改结构，不检查完整类型、默认值或性能索引。 |
+| `auto`（默认，含空值） | 自动创建五张表，为旧表补充字段、创建索引。需要 DDL 权限。 |
+| `validate` | 只读检查五张表的必需列、日志表与变更审计表的 `id` 唯一键、状态表和租约表的 `task` 唯一键、实例表 `session_id` 唯一键。不会修改结构，不检查完整类型、默认值或性能索引。 |
 | `manual` | 跳过建表及结构检查，由外部迁移流程准备表。表不完整时可能在首次同步或后续执行时失败。 |
 
 使用独立部署命令时，可在初始化对应 GORM 单例后调用 `worker.MigrateTaskStore("wechat", "m_")` 并检查返回错误。该调用显式执行与 `auto` 相同的建表和升级操作，不登记 Goose 版本。也可以通过[版本化 SQL 迁移](./stores.md#版本化迁移)管理结构。应用进程使用相同前缀和 `schemaMode = "validate"`，配合 `storeFailurePolicy = "stop"` 在结构缺失时停止调度。
@@ -524,6 +524,7 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 三种模式都会正常同步任务状态、写入执行日志和更新租约，因此运行账号仍需相应的数据读写权限。未知模式会报错，存储初始化和同步失败沿用上方的故障策略。以下自动补列行为只适用于 `auto`。
 
 - `<prefix>worker_task_logs` 保存执行日志，字段为 `id, run_id, instance_id, session_id, hostname, task, status, trigger_type, start_at, end_at, duration_ms, heartbeat_at, retry_count, progress, stop_requested, retry_of, retry_of_id, error, output, output_truncated, create_at`。新增 `run_id` 和 `(session_id, status, stop_requested)` 索引。`output` 使用 MySQL 的 `longtext` 或 PostgreSQL/SQLite 的 `TEXT`。
+- `<prefix>worker_task_changes` 保存配置操作，主键为自增 `id`，按 `(task, id)` 建索引。使用 `validate` 或 `manual` 的项目需提前建表，或在部署时通过 `MigrateTaskStore` 升级。
 - `<prefix>worker_instances` 以 `session_id` 为主键，保存 `instance_id, hostname, started_at, heartbeat_at, stopped_at`，时间均为 Unix 秒。使用 `validate` 或 `manual` 的项目需要在启动新版本前创建此表、补齐日志表的新列及索引。可使用上方的 `MigrateTaskStore`。
 - `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, distributed, timeout_ns, display_name, description, task_group, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补列。`timeout_ns` 保存动态超时的纳秒值，NULL 沿用本地配置，0 表示显式取消超时。管理接口拒绝负值，直接写入数据库的负值会被忽略，调度器沿用本地默认超时。`distributed` 为 NULL 时沿用本地配置，修改后会同步到所有实例；开启时要求已配置 `store` 且 `storeFailurePolicy` 不能为 `memory`。`display_name`、`description`、`task_group` 为 NULL 时沿用代码/TOML 默认值。
 - `<prefix>worker_task_leases` 保存分布式任务的持有者、到期时间、最近领取的定时周期和启动触发时间。
@@ -542,6 +543,23 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 直接修改上述字段会在下一次轮询时生效。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。切换 `distributed` 会重新挂载定时计划，使 `@every` 任务即时切换对齐边界。
 
+### 任务配置变更审计
+
+`UpdateTask`、`SetEnabled`、`ResetTask` 和 governor 的 `update`、`enable`、`reset` 成功后各记录一次。提交相同配置也保留操作记录。初始化、轮询、直接修改数据库和失败请求不生成记录。启用存储后，调度器在同一事务内读取最新设置、修改配置并写入审计。写入审计失败会回滚配置。本机内存模式仅保留最近 200 条，重启后清空。执行日志的清理策略不删除配置审计。
+
+- `before` 和 `after` 保存可编辑字段的有效值，包括 cron 表达式、开关、并发、分布式、超时、显示名、说明和分组。超时用 Go 时长字符串表示。
+- `action` 为 `enable`、`disable`、`update` 或 `reset`。`source` 为 `go` 或 `governor`，另有 `task`、`instance_id`、`session_id`、`changed_at`（Unix 毫秒）。HTTP 记录直接连接地址 `peer`，共享令牌无法识别个人。应用或认证中间件可用 `worker.WithTaskActor(ctx, verifiedUserID)` 传入已确认的身份，未设置时省略 `actor`。不要将令牌写入身份或任务描述。
+- `s.TaskChanges(ctx, task, beforeID, limit)` 返回 `([]worker.TaskChange, error)`。任务名为空查询全部，按 ID 降序。首次传 0，下一页传上一页最后一条的 ID。默认 20 条，上限 100 条。
+
+```go
+ctx = worker.WithTaskActor(ctx, verifiedUserID)
+enabled := false
+if err := s.UpdateTask(ctx, "aiPrintPoll", worker.TaskUpdate{Enabled: &enabled}); err != nil {
+    return err
+}
+changes, err := s.TaskChanges(ctx, "aiPrintPoll", 0, 20)
+```
+
 ### governor 管理端点
 
 端点注册在 governor 端口（默认 9093）。配置了 `authToken` 时需 `Authorization: Bearer <token>`，未配置时仅允许本机 loopback 访问。常驻调度器未运行时，端点返回 HTTP 503。
@@ -549,6 +567,9 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 ```bash
 # 任务列表（全部命令，含类型、启用状态、spec、来源、上次执行结果）
 curl 'http://127.0.0.1:9093/worker/tasks'
+
+# 配置操作记录，task 可选，翻页时加 &before_id=上一页最后一条的ID
+curl 'http://127.0.0.1:9093/worker/tasks/changes?task=aiPrintPoll&limit=20'
 
 # 单个任务详情，默认省略最近一次的输出，按需添加 &includeOutput=true
 curl 'http://127.0.0.1:9093/worker/tasks/detail?task=aiPrintPoll'

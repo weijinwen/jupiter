@@ -155,6 +155,10 @@ func TestMigrationFailureAudit(t *testing.T) {
 	countRows(t, db, "versions_checksums", 2)
 	countRows(t, db, "versions_audit WHERE status='failed' AND direction='down'", 1)
 	require.NoError(t, db.Exec("DROP TRIGGER reject_down").Error)
+	require.ErrorContains(t, RollbackSQLMigration(ctx, name), "dirty migration")
+	var batch string
+	require.NoError(t, db.Raw("SELECT batch_id FROM versions_dirty WHERE direction='down'").Row().Scan(&batch))
+	require.NoError(t, RepairSQLMigration(ctx, name, 2, batch))
 	require.NoError(t, RollbackSQLMigration(ctx, name))
 	countRows(t, db, "versions_checksums", 1)
 	require.NoError(t, db.Exec("CREATE TRIGGER reject_audit BEFORE INSERT ON versions_audit WHEN NEW.status='success' BEGIN SELECT RAISE(ABORT, 'reject audit'); END;").Error)

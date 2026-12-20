@@ -17,6 +17,8 @@
 - **日志管理**：基于 zap 的结构化日志系统
 - **缓存支持**：内置 FreeCache、Golang LRU 多种缓存实现
 - **数据库支持**：支持 MySQL、PostgreSQL、SQLite（GORM）、MongoDB（`mongox`）、MeiliSearch、Elasticsearch 等多种数据存储
+- [定时任务](docs/worker.md)支持跨实例管理及配置变更审计。
+- [SQL 迁移](docs/stores.md#迁移命令)支持风险检查、回滚预览、脏状态与基线保护。
 - **客户端支持**：内置 Redis 客户端与基于 Resty 的 HTTP 客户端
 - **WebSocket 支持**：`xgin`/`xhertz` 均提供 WebSocket 升级能力
 - **优雅停止**：基于信号的优雅停止（`GracefulStop`），支持停止排空超时配置

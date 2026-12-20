@@ -15,7 +15,6 @@
 package gorm
 
 import (
-	"cmp"
 	"context"
 	"crypto/rand"
 	"database/sql"
@@ -91,6 +90,7 @@ func (r *sqlMigrationRegistry) names() []string {
 
 // sqlMigrationOptions 单个数据库的 SQL 迁移行为配置
 type sqlMigrationOptions struct {
+	lint                         string
 	tableName                    string
 	verbose                      bool
 	lock                         bool
@@ -213,11 +213,14 @@ type SQLMigrationStatusResult struct {
 	Dir string
 	// Migrations 按版本号升序排列的迁移状态
 	Migrations []SQLMigrationStatus
+	// Dirty 包含正在执行或待人工核实的迁移版本和批次。
+	Dirty string
 	// Error 查询该数据源失败时的错误信息，成功时为空
 	Error string
 }
 
 func (config *Config) applySQLMigrationConfig(opts *sqlMigrationOptions) {
+	opts.lint = config.MigrationLint
 	if config.MigrationTable != "" {
 		opts.tableName = config.MigrationTable
 	}
@@ -318,6 +321,7 @@ type sqlMigrationTarget struct {
 	applied   []int64 // 按执行时间倒序，不含版本 0
 	change    migrationChange
 	batchID   string
+	dirty     *dirtyMigration
 }
 
 func (t *sqlMigrationTarget) dialectLabel() string {
@@ -394,7 +398,7 @@ func resolveSQLMigration(name string) (*sqlMigrationTarget, error) {
 // 支持 migration:run / migration:status 后直接跟配置名，也兼容 run migration:run <name>。
 func migrationFilterArgs(subcommand string, args []string) []string {
 	switch subcommand {
-	case "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
+	case "migration:lint", "migration:rollback-plan", "migration:repair", "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
 		"migration:rollback", "migration:up-to", "migration:down-to", "migration:baseline", "migration:history", "migration:version":
 		return args
 	case "run":
@@ -445,6 +449,9 @@ func executeMigrationChange(ctx context.Context, names []string, change migratio
 		}
 		target.change, target.batchID = change, batch
 		if err := target.validateChange(ctx); err != nil {
+			return fmt.Errorf("sql migrate database %s: preflight: %w", name, err)
+		}
+		if err := target.lintChange(ctx); err != nil {
 			return fmt.Errorf("sql migrate database %s: preflight: %w", name, err)
 		}
 		targets = append(targets, target)
@@ -502,6 +509,7 @@ func runSQLMigrationDatabase(ctx context.Context, target *sqlMigrationTarget) er
 	if err != nil {
 		return err
 	}
+	store.remaining = target.steps()
 	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, store)
 	if err != nil {
 		return err
@@ -569,6 +577,9 @@ func SQLMigrationStatusAll(ctx context.Context, names ...string) ([]SQLMigration
 
 		if resolveErr == nil {
 			result.Migrations, resolveErr = readSQLMigrationStatus(ctx, target)
+			if target.dirty != nil {
+				result.Dirty = target.dirty.err().Error()
+			}
 		}
 
 		if resolveErr != nil {
@@ -599,7 +610,7 @@ func readSQLMigrationStatus(ctx context.Context, target *sqlMigrationTarget) ([]
 	}
 	// Provider.Status 会在首次访问时建表。只读取文件列表与已有的版本历史。
 	sources := provider.ListSources()
-	store, err := database.NewStore(dialect, cmp.Or(target.opts.tableName, goose.DefaultTablename))
+	store, err := newChecksumStore(target, dialect)
 	if err != nil {
 		return nil, err
 	}
@@ -609,6 +620,10 @@ func readSQLMigrationStatus(ctx context.Context, target *sqlMigrationTarget) ([]
 	}
 	defer conn.Close()
 
+	target.dirty, err = store.readDirty(ctx, conn)
+	if err != nil {
+		return nil, err
+	}
 	statuses := make([]SQLMigrationStatus, 0, len(sources))
 	hasHistoryTable := true
 	for _, source := range sources {
@@ -679,6 +694,11 @@ func WriteSQLMigrationStatus(ctx context.Context, w io.Writer, names ...string) 
 				return err
 			}
 			continue
+		}
+		if result.Dirty != "" {
+			if _, err := fmt.Fprintf(w, "[%s] %s\n", result.Name, result.Dirty); err != nil {
+				return err
+			}
 		}
 		applied := 0
 		for _, item := range result.Migrations {
@@ -815,7 +835,7 @@ func (l gooseZapLogger) Fatalf(format string, v ...any) {
 }
 
 func init() {
-	for _, action := range []string{"rollback", "up-to", "down-to", "baseline", "version", "history"} {
+	for _, action := range []string{"lint", "rollback-plan", "repair", "rollback", "up-to", "down-to", "baseline", "version", "history"} {
 		worker.RegisterCLI("migration:"+action, func(ctx context.Context) error {
 			return runMigrationAction(ctx, os.Stdout, action, migrationCommandFilterArgs())
 		})
