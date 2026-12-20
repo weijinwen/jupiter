@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -24,7 +25,6 @@ type checksumStore struct {
 	files           map[int64]migrationFile
 	target          *sqlMigrationTarget
 	started         time.Time
-	states          map[int64]string
 	remaining       []migrationFile
 	armed           bool
 	protectionReady bool
@@ -51,11 +51,13 @@ func (db singleRowDB) ExecContext(ctx context.Context, query string, args ...any
 	return result, nil
 }
 
+var migrationTablePart = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*$`)
+
 func newChecksumStore(t *sqlMigrationTarget, dialect goose.Dialect) (*checksumStore, error) {
 	name := cmp.Or(t.opts.tableName, goose.DefaultTablename)
 	parts := strings.Split(name, ".")
 	for _, part := range parts {
-		if part == "" || !migrationName.MatchString(part) {
+		if part == "" || !migrationTablePart.MatchString(part) {
 			return nil, fmt.Errorf("invalid migration table %q", name)
 		}
 	}
@@ -100,15 +102,10 @@ func (s *checksumStore) Insert(ctx context.Context, db database.DBTxConn, req da
 	if req.Version == 0 {
 		return s.Store.Insert(ctx, singleRowDB{db}, req)
 	}
-	return s.writeMetadata(ctx, db, req.Version, true)
+	return s.writeMetadata(ctx, db, req.Version)
 }
 
-// Delete 同步移除校验和，保留独立审计历史，允许下次重新升级。
-func (s *checksumStore) Delete(ctx context.Context, db database.DBTxConn, version int64) error {
-	return s.writeMetadata(ctx, db, version, false)
-}
-
-func (s *checksumStore) writeMetadata(ctx context.Context, db database.DBTxConn, version int64, up bool) error {
+func (s *checksumStore) writeMetadata(ctx context.Context, db database.DBTxConn, version int64) error {
 	// NO TRANSACTION 的 SQL 已在裸连接上执行，仅对元数据写入开启事务。
 	if conn, ok := db.(*sql.Conn); ok {
 		tx, err := conn.BeginTx(ctx, nil)
@@ -116,7 +113,7 @@ func (s *checksumStore) writeMetadata(ctx context.Context, db database.DBTxConn,
 			return err
 		}
 		defer tx.Rollback()
-		if err := s.writeMetadata(ctx, tx, version, up); err != nil {
+		if err := s.writeMetadata(ctx, tx, version); err != nil {
 			return err
 		}
 		return tx.Commit()
@@ -126,37 +123,18 @@ func (s *checksumStore) writeMetadata(ctx context.Context, db database.DBTxConn,
 		return fmt.Errorf("unplanned migration %d", version)
 	}
 	meta := singleRowDB{db}
-	if up {
-		if _, err := meta.ExecContext(ctx, "INSERT INTO "+s.table+" (version_id,checksum) VALUES ("+s.bind(2)+")", version, file.checksum); err != nil {
-			return err
-		}
-		if err := s.Store.Insert(ctx, meta, database.InsertRequest{Version: version}); err != nil {
-			return err
-		}
-	} else {
-		// 引入校验和之前的版本仅有 Goose 记录。
-		if s.states[version] != "unverified" {
-			if _, err := meta.ExecContext(ctx, "DELETE FROM "+s.table+" WHERE version_id = "+s.bind(1), version); err != nil {
-				return err
-			}
-		}
-		if err := s.Store.Delete(ctx, meta, version); err != nil {
-			return err
-		}
+	if _, err := meta.ExecContext(ctx, "INSERT INTO "+s.table+" (version_id,checksum) VALUES ("+s.bind(2)+")", version, file.checksum); err != nil {
+		return err
 	}
-	if s.target.change.command == "baseline" {
-		if _, err := meta.ExecContext(ctx, "INSERT INTO "+s.baselineTable()+" (version_id) VALUES ("+s.bind(1)+")", version); err != nil {
-			return err
-		}
+	if err := s.Store.Insert(ctx, meta, database.InsertRequest{Version: version}); err != nil {
+		return err
 	}
 	if err := s.audit(ctx, db, file, time.Since(s.started), nil); err != nil {
 		return err
 	}
 	// MySQL DDL 可能隐式提交，最后才释放保护标记。
-	if s.target.change.command != "baseline" {
-		if err := s.advanceGuard(ctx, db, version); err != nil {
-			return err
-		}
+	if err := s.advanceGuard(ctx, db, version); err != nil {
+		return err
 	}
 	s.started = time.Now()
 	return nil
@@ -189,7 +167,7 @@ func (s *checksumStore) check(ctx context.Context, db database.DBTxConn, history
 		return nil, err
 	}
 	states := map[int64]string{}
-	// Goose 按写入顺序倒序读取，遇到 0 即停止降级。异常历史必须在执行第一条 SQL 前拒绝。
+	// Goose 按写入顺序倒序读取，最早的记录必须为初始版本 0。
 	if len(history) > 0 && history[len(history)-1].Version != 0 {
 		return nil, errors.New("migration history must start with zero version")
 	}
@@ -225,7 +203,7 @@ func (s *checksumStore) check(ctx context.Context, db database.DBTxConn, history
 
 // 在 Goose 取得迁移锁后也会再次检查版本，防止并发发布绕开预检。
 func (s *checksumStore) ListMigrations(ctx context.Context, db database.DBTxConn) ([]*database.ListMigrationsResult, error) {
-	// Goose Up/UpTo 会先无锁调用 HasPending 触发 ListMigrations；此处只读返回，避免未持锁时抢写 _dirty。
+	// Goose Up 会先无锁调用 HasPending 触发 ListMigrations；此处只读返回，避免未持锁时抢写 _dirty。
 	if s.needsLock && !s.lockHeld {
 		return s.Store.ListMigrations(ctx, db)
 	}
@@ -237,17 +215,12 @@ func (s *checksumStore) ListMigrations(ctx context.Context, db database.DBTxConn
 	if err != nil {
 		return nil, err
 	}
-	if s.states, err = s.check(ctx, db, history); err != nil {
+	if _, err := s.check(ctx, db, history); err != nil {
 		return nil, err
 	}
-	// 预检之后若其他部署已修改历史，不能把 rollback 转而应用到别的版本。
+	// 历史变化后，预检得到的待执行列表和保护标记可能已失效。
 	if !slices.Equal(appliedVersions(history), s.target.applied) {
 		return nil, errors.New("migration history changed after preflight")
-	}
-	if s.target.change.isDown() {
-		if err := s.checkBaseline(ctx, db); err != nil {
-			return nil, err
-		}
 	}
 	if err := s.startGuard(ctx, db); err != nil {
 		return nil, err
@@ -321,6 +294,7 @@ func planTarget(ctx context.Context, name string, w io.Writer) (*sqlMigrationTar
 		state := states[f.version]
 		if state == "" {
 			state = "pending"
+			t.pending = append(t.pending, f)
 			if f.version < latest {
 				if !t.opts.allowOutOfOrder {
 					return nil, fmt.Errorf("out-of-order migration %s below %d", f.name, latest)

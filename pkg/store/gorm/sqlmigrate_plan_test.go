@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -14,23 +15,18 @@ import (
 	"github.com/weijinwen/jupiter/pkg/worker"
 )
 
-func TestSQLMigrationCreateValidateOffline(t *testing.T) {
+func TestSQLMigrationValidateOffline(t *testing.T) {
 	resetSQLMigrationRegistry(t)
-	dir := filepath.Join(t.TempDir(), "new")
+	dir := t.TempDir()
 	loadMigrationTestConfigWithExtra(t, "offline", "", fmt.Sprintf("migrationDir = %q", dir))
-	_, err := CreateSQLMigration("offline", "../escape")
-	require.Error(t, err)
-	path, err := CreateSQLMigration("offline", "create_users")
-	require.NoError(t, err)
-	require.Regexp(t, `^\d{14}_create_users\.sql$`, filepath.Base(path))
-	_, err = CreateSQLMigration("offline", "create_users")
-	require.ErrorContains(t, err, "already exists")
+	path := filepath.Join(dir, "1_init.sql")
+	writeSQLMigration(t, dir, "1_init.sql", "-- +goose Up\n")
 	require.ErrorContains(t, ValidateSQLMigrations(t.Context()), "empty")
 	require.NoError(t, os.WriteFile(path, []byte("-- +goose Up\nSELECT 1;\n"), 0600))
 	require.NoError(t, ValidateSQLMigrations(t.Context(), "offline"))
 	require.Error(t, ValidateSQLMigrations(t.Context(), "missing"))
 	require.Equal(t, []string{"offline"}, migrationFilterArgs("migration:plan", []string{"offline"}))
-	require.Equal(t, []string{"create_users", "offline"}, migrationFilterArgs("run", []string{"migration:create", "create_users", "offline"}))
+	require.Equal(t, []string{"offline"}, migrationFilterArgs("run", []string{"migration:validate", "offline"}))
 }
 
 func TestSQLMigrationValidateFiles(t *testing.T) {
@@ -51,8 +47,7 @@ func TestSQLMigrationValidateFiles(t *testing.T) {
 	require.NoError(t, ValidateSQLMigrations(t.Context(), "embedded"))
 	files["01_dup.sql"] = files["1_a.sql"]
 	require.ErrorContains(t, ValidateSQLMigrations(t.Context()), "duplicate version")
-	_, err := CreateSQLMigration("embedded", "example")
-	require.ErrorContains(t, err, "explicit filesystem")
+
 }
 
 func TestSQLMigrationPlanChecksumsAndHistory(t *testing.T) {
@@ -143,11 +138,8 @@ func TestSQLMigrationNonTransactionalHistoryFailure(t *testing.T) {
 	require.Contains(t, buf.String(), "[pending] 2_tweak.sql")
 	require.Contains(t, buf.String(), "dirty migration")
 	require.ErrorContains(t, RunSQLMigrations(t.Context()), "dirty migration")
-	var batch string
-	require.NoError(t, db.Raw("SELECT batch_id FROM goose_db_version_dirty").Row().Scan(&batch))
-	require.NoError(t, RepairSQLMigration(t.Context(), "metadata", 2, batch))
-	require.NoError(t, db.Exec("DROP TRIGGER reject_version").Error)
-	require.NoError(t, RunSQLMigrations(t.Context()))
+	countRows(t, db, "goose_db_version_checksums", 1)
+	countRows(t, db, "goose_db_version_dirty WHERE version_id=2", 1)
 }
 
 func TestSQLMigrationPlanRejectsEmptyHistory(t *testing.T) {
@@ -163,9 +155,18 @@ func TestSQLMigrationPlanRejectsEmptyHistory(t *testing.T) {
 }
 
 func TestSQLMigrationRestrictedToCLI(t *testing.T) {
-	for _, name := range []string{"migration:lint", "migration:rollback-plan", "migration:repair", "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
-		"migration:rollback", "migration:up-to", "migration:down-to", "migration:baseline", "migration:history", "migration:version"} {
-		require.Contains(t, worker.List(), name)
+	commands := []string{"migration:lint", "migration:run", "migration:status", "migration:validate", "migration:plan"}
+	var registered []string
+	for _, name := range worker.List() {
+		if strings.HasPrefix(name, "migration:") {
+			registered = append(registered, name)
+		}
+	}
+	require.ElementsMatch(t, commands, registered)
+	for _, name := range commands {
+		args := []string{"db"}
+		require.Equal(t, args, migrationFilterArgs(name, args))
+		require.Equal(t, args, migrationFilterArgs("run", []string{name, "db"}))
 		s := worker.NewScheduler(&worker.SchedulerConfig{Enable: true, Tasks: map[string]worker.TaskConfig{name: {Spec: "0 0 1 1 *"}}})
 		require.NoError(t, s.Start())
 		require.ErrorContains(t, s.RunOnce(name), "restricted")
@@ -175,4 +176,5 @@ func TestSQLMigrationRestrictedToCLI(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	require.ErrorIs(t, worker.Execute(ctx, "migration:run"), context.Canceled)
+	require.ErrorIs(t, worker.Execute(ctx, "migration:lint"), context.Canceled)
 }

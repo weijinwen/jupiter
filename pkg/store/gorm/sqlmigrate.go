@@ -318,8 +318,8 @@ type sqlMigrationTarget struct {
 	config    *Config
 	configErr error
 	files     []migrationFile
-	applied   []int64 // 按执行时间倒序，不含版本 0
-	change    migrationChange
+	applied   []int64         // 按执行时间倒序，不含版本 0
+	pending   []migrationFile // 与文件列表同序，供风险检查与执行保护共用
 	batchID   string
 	dirty     *dirtyMigration
 }
@@ -398,8 +398,7 @@ func resolveSQLMigration(name string) (*sqlMigrationTarget, error) {
 // 支持 migration:run / migration:status 后直接跟配置名，也兼容 run migration:run <name>。
 func migrationFilterArgs(subcommand string, args []string) []string {
 	switch subcommand {
-	case "migration:lint", "migration:rollback-plan", "migration:repair", "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
-		"migration:rollback", "migration:up-to", "migration:down-to", "migration:baseline", "migration:history", "migration:version":
+	case "migration:lint", "migration:run", "migration:status", "migration:validate", "migration:plan":
 		return args
 	case "run":
 		if len(args) > 1 {
@@ -429,10 +428,6 @@ func RunSQLMigrations(ctx context.Context, names ...string) error {
 
 // runSQLMigrationsForNames 按配置名升序顺序执行；失败即停并在错误中列出未执行的数据源。
 func runSQLMigrationsForNames(ctx context.Context, names []string) error {
-	return executeMigrationChange(ctx, names, migrationChange{command: "run"})
-}
-
-func executeMigrationChange(ctx context.Context, names []string, change migrationChange) error {
 	batch := rand.Text()
 	targets := make([]*sqlMigrationTarget, 0, len(names))
 	for i, name := range names {
@@ -447,11 +442,11 @@ func executeMigrationChange(ctx context.Context, names []string, change migratio
 			remaining := append(slices.Clone(names[:i]), names[i+1:]...)
 			return fmt.Errorf("sql migrate database %s: preflight: %w; remaining databases not executed: %s", name, err, strings.Join(remaining, ", "))
 		}
-		target.change, target.batchID = change, batch
-		if err := target.validateChange(ctx); err != nil {
-			return fmt.Errorf("sql migrate database %s: preflight: %w", name, err)
+		if target.dirty != nil {
+			return fmt.Errorf("sql migrate database %s: preflight: %w", name, target.dirty.err())
 		}
-		if err := target.lintChange(ctx); err != nil {
+		target.batchID = batch
+		if err := target.lintPending(ctx); err != nil {
 			return fmt.Errorf("sql migrate database %s: preflight: %w", name, err)
 		}
 		targets = append(targets, target)
@@ -507,11 +502,9 @@ func runSQLMigrationDatabase(ctx context.Context, target *sqlMigrationTarget) er
 	if err != nil {
 		return err
 	}
-	store.remaining = target.steps()
+	store.remaining = target.pending
 	store.needsLock = target.opts.lock && (dialect == goose.DialectMySQL || dialect == goose.DialectPostgres)
-	if !store.needsLock && (target.change.command == "run" || target.change.command == "" || target.change.command == "up-to") {
-		store.skipFirstList = true
-	}
+	store.skipFirstList = !store.needsLock
 	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, store)
 	if err != nil {
 		return err
@@ -527,19 +520,15 @@ func runSQLMigrationDatabase(ctx context.Context, target *sqlMigrationTarget) er
 		}
 	}
 	// MySQL/Postgres 开启迁移锁时，ensure 延迟到锁包装器取得锁后执行，避免并发建表冲突。
-	if !store.needsLock && target.change.command != "baseline" {
+	if !store.needsLock {
 		if err = store.ensure(ctx, sqlDB); err != nil {
 			return err
 		}
 	}
 	xlog.Jupiter().Info("sql migrate start", append(target.logFields(), zap.String("batch_id", target.batchID))...)
-	results, err := target.applyChange(ctx, sqlDB, provider, store)
+	results, err := provider.Up(ctx)
 	if err != nil {
 		return store.recordFailure(ctx, sqlDB, err)
-	}
-	if target.change.command == "baseline" {
-		xlog.Jupiter().Info("sql baseline recorded", append(target.logFields(), zap.Int64("version", target.change.version))...)
-		return nil
 	}
 	if len(results) == 0 {
 		xlog.Jupiter().Info("no pending sql migrations", target.logFields()...)
@@ -918,26 +907,13 @@ func (l gooseZapLogger) Fatalf(format string, v ...any) {
 }
 
 func init() {
-	for _, action := range []string{"lint", "rollback-plan", "repair", "rollback", "up-to", "down-to", "baseline", "version", "history"} {
-		worker.RegisterCLI("migration:"+action, func(ctx context.Context) error {
-			return runMigrationAction(ctx, os.Stdout, action, migrationCommandFilterArgs())
-		})
-	}
-	worker.RegisterCLI("migration:run", runSQLMigrationCommand)
-	worker.RegisterCLI("migration:create", func(ctx context.Context) error {
-		args := migrationCommandFilterArgs()
-		if len(args) != 2 {
-			return errors.New("usage: migration:create <description> <database>")
-		}
+	worker.RegisterCLI("migration:lint", func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		path, err := CreateSQLMigration(args[1], args[0])
-		if err == nil {
-			fmt.Println(path)
-		}
-		return err
+		return WriteSQLMigrationLint(ctx, os.Stdout, migrationCommandFilterArgs()...)
 	})
+	worker.RegisterCLI("migration:run", runSQLMigrationCommand)
 	worker.RegisterCLI("migration:validate", func(ctx context.Context) error {
 		if err := ValidateSQLMigrations(ctx, migrationCommandFilterArgs()...); err != nil {
 			return err

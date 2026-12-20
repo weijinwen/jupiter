@@ -3,8 +3,6 @@ package gorm
 import (
 	"bytes"
 	"context"
-	"io"
-	"strings"
 	"testing"
 	"testing/fstest"
 
@@ -25,29 +23,13 @@ func TestMigrationDirtyRecovery(t *testing.T) {
 	var report bytes.Buffer
 	require.NoError(t, WriteSQLMigrationStatus(ctx, &report, name))
 	require.Contains(t, report.String(), "batch="+batch)
-	for _, attempt := range []func() error{
-		func() error { return RunSQLMigrations(ctx, name) },
-		func() error { return UpToSQLMigration(ctx, name, 3) },
-		func() error { return BaselineSQLMigrations(ctx, name, 1) },
-		func() error { return RollbackSQLMigration(ctx, name) },
-		func() error { return DownToSQLMigration(ctx, name, 0) },
-	} {
-		require.ErrorContains(t, attempt(), "dirty migration")
-	}
+	require.ErrorContains(t, RunSQLMigrations(ctx, name), "dirty migration")
 	countRows(t, db, "t1", 1)
-	require.Error(t, RepairSQLMigration(ctx, name, 1, batch))
-	require.Error(t, RepairSQLMigration(ctx, name, 2, "another"))
-	require.Error(t, runMigrationAction(ctx, io.Discard, "repair", []string{"2", batch, name}))
-	require.NoError(t, db.Exec("CREATE TRIGGER reject_repair BEFORE INSERT ON versions_audit WHEN NEW.direction='repair' BEGIN SELECT RAISE(IGNORE); END;").Error)
-	require.Error(t, RepairSQLMigration(ctx, name, 2, batch))
 	countRows(t, db, "versions_dirty", 1)
-	require.NoError(t, db.Exec("DROP TRIGGER reject_repair").Error)
+	// 模拟人工恢复业务数据及对应批次的元数据。
 	require.NoError(t, db.Exec("DELETE FROM t1").Error)
 	require.NoError(t, db.Exec("CREATE TABLE missing(id INTEGER)").Error)
-	require.NoError(t, runMigrationAction(ctx, io.Discard, "repair", []string{"2", batch, name, "confirm-retry"}))
-	require.Error(t, RepairSQLMigration(ctx, name, 2, batch))
-	countRows(t, db, "versions_dirty", 0)
-	countRows(t, db, "versions_audit WHERE direction='repair'", 1)
+	require.NoError(t, db.Exec("DELETE FROM versions_dirty WHERE guard_id=1 AND version_id=2 AND batch_id=?", batch).Error)
 	countRows(t, db, "versions WHERE version_id=2", 0)
 	require.NoError(t, RunSQLMigrations(ctx, name))
 	countRows(t, db, "t1", 1)
@@ -66,62 +48,13 @@ func TestMigrationGuardMustPersist(t *testing.T) {
 	countRows(t, db, "t1", 0)
 }
 
-func TestMigrationBaselineSurvivesAuditLoss(t *testing.T) {
-	name, db, dir := changeDB(t, "")
-	ctx := t.Context()
-	for i := 1; i <= 3; i++ {
-		changeFile(t, dir, i)
-	}
-	require.NoError(t, BaselineSQLMigrations(ctx, name, 2))
-	countRows(t, db, "versions_baseline", 2)
-	require.NoError(t, db.Exec("DROP TABLE versions_baseline").Error)
-	require.ErrorContains(t, WriteSQLRollbackPlan(ctx, io.Discard, name), "baseline")
-	require.False(t, db.Migrator().HasTable("versions_baseline"))
-	require.NoError(t, RunSQLMigrations(ctx, name))
-	countRows(t, db, "versions_baseline", 2)
-	require.NoError(t, db.Exec("DROP TABLE versions_audit").Error)
-	require.ErrorContains(t, WriteSQLRollbackPlan(ctx, io.Discard, name, 0), "baseline")
-	require.ErrorContains(t, DownToSQLMigration(ctx, name, 1), "baseline")
-	require.True(t, db.Migrator().HasTable("t3"))
-	require.False(t, db.Migrator().HasTable("versions_audit"))
-	require.NoError(t, RollbackSQLMigration(ctx, name))
-	require.ErrorContains(t, RollbackSQLMigration(ctx, name), "baseline")
-}
-
-func TestMigrationRollbackPlanReadOnly(t *testing.T) {
-	name, db, dir := changeDB(t, "")
-	ctx := t.Context()
-	for i := 1; i <= 3; i++ {
-		changeFile(t, dir, i)
-	}
-	require.NoError(t, RunSQLMigrations(ctx, name))
-	require.NoError(t, db.Exec("DROP TABLE versions_dirty").Error)
-	var out bytes.Buffer
-	require.NoError(t, runMigrationAction(ctx, &out, "rollback-plan", []string{"1", name}))
-	report := out.String()
-	require.Contains(t, report, "[high] DROP")
-	require.Contains(t, report, "[down] 3 3_table.sql")
-	require.Contains(t, report, "DROP TABLE t2;")
-	require.Less(t, strings.Index(report, "DROP TABLE t3;"), strings.Index(report, "DROP TABLE t2;"))
-	require.NotContains(t, report, "CREATE TABLE")
-	require.NotContains(t, report, "DROP TABLE t1")
-	require.False(t, db.Migrator().HasTable("versions_dirty"))
-	countRows(t, db, "versions_audit", 3)
-	require.True(t, db.Migrator().HasTable("t3"))
-	out.Reset()
-	require.NoError(t, runMigrationAction(ctx, &out, "rollback-plan", []string{name}))
-	require.NotContains(t, out.String(), "t2;")
-	require.Error(t, WriteSQLRollbackPlan(ctx, &out, name, 4))
-	require.Error(t, WriteSQLRollbackPlan(ctx, &out, name, -1))
-}
-
 func TestMigrationLint(t *testing.T) {
 	resetSQLMigrationRegistry(t)
 	const src = "-- +goose Up\nALTER TABLE foo ADD COLUMN a TEXT;\nDELETE FROM foo WHERE id=1;\n-- +goose Down\nTRUNCATE TABLE foo;\n"
 	files := fstest.MapFS{"1_foo.sql": {Data: []byte(src)}}
 	require.NoError(t, AddSQLMigrations("offline", files, WithSQLMigrationLint("block")))
 	var out bytes.Buffer
-	require.ErrorContains(t, runMigrationAction(t.Context(), &out, "lint", []string{"offline"}), "high-risk")
+	require.ErrorContains(t, WriteSQLMigrationLint(t.Context(), &out, "offline"), "high-risk")
 	require.Contains(t, out.String(), "up [medium] ALTER")
 	require.Contains(t, out.String(), "down [high] TRUNCATE")
 	require.NotContains(t, out.String(), "DELETE")
@@ -141,24 +74,10 @@ func TestMigrationLintPreflightDirection(t *testing.T) {
 	writeSQLMigration(t, dir, "2_change.sql", "-- +goose Up\nDELETE FROM t1;\n")
 	require.ErrorContains(t, RunSQLMigrations(ctx, name), "high-risk")
 	require.False(t, db.Migrator().HasTable("versions"))
-	require.NoError(t, UpToSQLMigration(ctx, name, 1))
-	require.NoError(t, WriteSQLRollbackPlan(ctx, io.Discard, name))
-	require.ErrorContains(t, RollbackSQLMigration(ctx, name), "high-risk")
+	// 文件 1 的 Down 中含 DROP，不影响正常升级。
+	writeSQLMigration(t, dir, "2_change.sql", "-- +goose Up\nDELETE FROM t1 WHERE id=1;\n")
+	require.NoError(t, RunSQLMigrations(ctx, name))
 	require.True(t, db.Migrator().HasTable("t1"))
-}
-
-func TestMigrationBaselineBackfillMustPersist(t *testing.T) {
-	name, db, dir := changeDB(t, "")
-	changeFile(t, dir, 1)
-	require.NoError(t, BaselineSQLMigrations(t.Context(), name, 1))
-	require.NoError(t, db.Exec("DELETE FROM versions_baseline").Error)
-	require.NoError(t, db.Exec("CREATE TRIGGER skip_baseline BEFORE INSERT ON versions_baseline BEGIN SELECT RAISE(IGNORE); END").Error)
-	changeFile(t, dir, 2)
-	require.ErrorContains(t, RunSQLMigrations(t.Context(), name), "baseline backfill incomplete")
-	require.False(t, db.Migrator().HasTable("t2"))
-	require.NoError(t, db.Exec("DROP TRIGGER skip_baseline").Error)
-	require.NoError(t, RunSQLMigrations(t.Context(), name))
-	countRows(t, db, "versions_baseline", 1)
 }
 
 func TestMigrationGuardTransitions(t *testing.T) {
@@ -168,9 +87,11 @@ func TestMigrationGuardTransitions(t *testing.T) {
 	}
 	require.NoError(t, RunSQLMigrations(t.Context(), name))
 	countRows(t, db, "versions_dirty", 0)
-	require.NoError(t, db.Exec("CREATE TRIGGER reject_last BEFORE INSERT ON versions_audit WHEN NEW.direction='down' AND NEW.version_id=1 AND NEW.status='success' BEGIN SELECT RAISE(IGNORE); END").Error)
-	require.ErrorContains(t, DownToSQLMigration(t.Context(), name, 0), "affected 0 rows")
-	countRows(t, db, "versions_dirty WHERE version_id=1 AND direction='down'", 1)
-	countRows(t, db, "versions WHERE version_id=2", 0)
-	countRows(t, db, "versions WHERE version_id=1", 1)
+	writeSQLMigration(t, dir, "3_c.sql", "-- +goose NO TRANSACTION\n-- +goose Up\nSELECT 3;\n")
+	writeSQLMigration(t, dir, "4_d.sql", "-- +goose NO TRANSACTION\n-- +goose Up\nSELECT 4;\n")
+	require.NoError(t, db.Exec("CREATE TRIGGER reject_last BEFORE INSERT ON versions_audit WHEN NEW.version_id=4 AND NEW.status='success' BEGIN SELECT RAISE(IGNORE); END").Error)
+	require.ErrorContains(t, RunSQLMigrations(t.Context(), name), "affected 0 rows")
+	countRows(t, db, "versions_dirty WHERE version_id=4 AND direction='up'", 1)
+	countRows(t, db, "versions WHERE version_id=3", 1)
+	countRows(t, db, "versions WHERE version_id=4", 0)
 }

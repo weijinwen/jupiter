@@ -305,7 +305,7 @@ app.RegisterWorker("optimize-db", func(ctx context.Context) error {
 | `RegisterManual(cmd)` | 允许 | 可通过配置加入 | 允许 |
 | `RegisterCLI(name, fn)` | 允许 | 禁止 | 禁止 |
 
-升级时，如果一次性命令仍需从后台执行，把注册改为 `worker.RegisterManual(&handler.DetailsSyncToSearchCommand{})`。敏感操作使用 `worker.RegisterCLI("init-data", initData)`，即使写入 TOML 也无法调度。内置的五个 `migration:*` 命令均采用此模式。相同名字重新注册会替换原有权限。
+升级时，如果一次性命令仍需从后台执行，把注册改为 `worker.RegisterManual(&handler.DetailsSyncToSearchCommand{})`。敏感操作使用 `worker.RegisterCLI("init-data", initData)`，即使写入 TOML 也无法调度。内置的 [SQL 迁移命令](./stores.md#迁移命令)均采用此模式。相同名字重新注册会替换原有权限。
 
 ### 配置
 

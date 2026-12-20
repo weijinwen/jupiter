@@ -29,7 +29,7 @@ func (o sqlMigrationOptions) validateLint() error {
 	return fmt.Errorf("invalid migrationLint %q", o.lint)
 }
 
-// 保留原 SQL 和 Goose 语句块，预览时不展开环境变量。
+// 按 Goose 注解拆分 SQL，保留原有语句块供离线检查。
 func migrationSections(data []byte) (up, down string, nonTx bool) {
 	text := string(data)
 	start, end, pos := 0, len(text), 0
@@ -287,14 +287,14 @@ func WriteSQLMigrationLint(ctx context.Context, w io.Writer, names ...string) er
 	return err
 }
 
-func (t *sqlMigrationTarget) lintChange(ctx context.Context) error {
+func (t *sqlMigrationTarget) lintPending(ctx context.Context) error {
 	if err := t.opts.validateLint(); err != nil {
 		return err
 	}
 	if t.opts.lint == "" || t.opts.lint == "off" {
 		return nil
 	}
-	for _, f := range t.steps() {
+	for _, f := range t.pending {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
@@ -302,10 +302,7 @@ func (t *sqlMigrationTarget) lintChange(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		sql, down, _ := migrationSections(data)
-		if t.change.isDown() {
-			sql = down
-		}
+		sql, _, _ := migrationSections(data)
 		for _, risk := range sqlRisks(sql) {
 			if risk.level == "high" && t.opts.lint == "block" {
 				return fmt.Errorf("%s: high-risk SQL blocked: %s", f.name, risk.reason)

@@ -8,94 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
-	"path/filepath"
-	"regexp"
 	"slices"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/pressly/goose/v3"
 )
-
-const migrationTemplate = `-- +goose Up
--- TODO: write the forward migration here.
-
--- +goose Down
--- TODO: write the rollback here.
-`
-
-var migrationName = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*$`)
-var createMu sync.Mutex
-
-const maxMigrationDescriptionLen = 128
-
-// CreateSQLMigration 在 migrationDir 中独占创建文件，不连接数据库。
-func CreateSQLMigration(name, description string) (string, error) {
-	if !migrationName.MatchString(description) {
-		return "", errors.New("expected a migration name like create_users")
-	}
-	if len(description) > maxMigrationDescriptionLen {
-		return "", fmt.Errorf("migration name too long (max %d characters)", maxMigrationDescriptionLen)
-	}
-	if _, ok := sqlMigrations.get(name); ok {
-		return "", fmt.Errorf("%s uses an explicit filesystem; create files in its source directory", name)
-	}
-	cfg, err := stdConfigWithError(name)
-	if err != nil {
-		return "", err
-	}
-	dir := cfg.MigrationDir
-	if dir == "" {
-		return "", fmt.Errorf("migrationDir missing for %s", name)
-	}
-	createMu.Lock()
-	defer createMu.Unlock()
-	if err := os.MkdirAll(dir, 0755); err != nil {
-		return "", err
-	}
-	entries, err := os.ReadDir(dir)
-	if err != nil {
-		return "", err
-	}
-	stamp := time.Now().UTC().Truncate(time.Second)
-	used := map[string]bool{}
-	for _, entry := range entries {
-		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".sql") {
-			continue
-		}
-		prefix, suffix, _ := strings.Cut(entry.Name(), "_")
-		if strings.EqualFold(suffix, description+".sql") {
-			return "", fmt.Errorf("migration already exists: %s", entry.Name())
-		}
-		used[prefix] = true
-	}
-	const maxCreateRetries = 10
-	for range maxCreateRetries {
-		for used[stamp.Format("20060102150405")] {
-			stamp = stamp.Add(time.Second)
-		}
-		version := stamp.Format("20060102150405")
-		path := filepath.Join(dir, version+"_"+description+".sql")
-		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-		if errors.Is(err, os.ErrExist) {
-			// 跨进程同秒撞名时递增时间戳重试。
-			used[version] = true
-			stamp = stamp.Add(time.Second)
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		_, writeErr := f.WriteString(migrationTemplate)
-		if err := errors.Join(writeErr, f.Close()); err != nil {
-			return "", err
-		}
-		return path, nil
-	}
-	return "", fmt.Errorf("failed to create unique migration file for %s after %d retries", description, maxCreateRetries)
-}
 
 type migrationFile struct {
 	nonTx    bool

@@ -10,7 +10,7 @@
 - [核心模块](./core.md)
 - [服务器组件](./servers.md)
 - [客户端组件](./clients.md)
-- [存储组件、SQL 迁移、风险检查与回滚预览](./stores.md)
+- [存储组件、SQL 迁移、风险检查与批次审计](./stores.md)
 - [缓存组件](./caches.md)
 - [命令行参数](./flag.md)
 - [工具函数](./utils.md)

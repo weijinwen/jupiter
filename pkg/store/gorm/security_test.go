@@ -1,12 +1,10 @@
 package gorm
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
 	"fmt"
-	"io"
 	"strings"
 	"sync"
 	"testing"
@@ -62,10 +60,9 @@ func TestMigrationNoLockHasPendingDoesNotArmDirty(t *testing.T) {
 	writeSQLMigration(t, dir, "2_next.sql", "-- +goose NO TRANSACTION\n-- +goose Up\nCREATE TABLE items2(id INTEGER);\n")
 	target, err := planTarget(ctx, name, ioDiscard{})
 	require.NoError(t, err)
-	target.change = migrationChange{command: "run"}
 	store, err := newChecksumStore(target, goose.DialectSQLite3)
 	require.NoError(t, err)
-	store.remaining = target.steps()
+	store.remaining = target.pending
 	store.needsLock = true
 	store.lockHeld = false
 
@@ -89,7 +86,7 @@ func TestMigrationNoLockHasPendingDoesNotArmDirty(t *testing.T) {
 	// 场景 3：模拟无锁方言（SQLite）Up 首次 HasPending 调用 ListMigrations 不提前写 _dirty。
 	storeNoLock, err := newChecksumStore(target, goose.DialectSQLite3)
 	require.NoError(t, err)
-	storeNoLock.remaining = target.steps()
+	storeNoLock.remaining = target.pending
 	storeNoLock.skipFirstList = true
 	_, err = storeNoLock.ListMigrations(ctx, sqlDB)
 	require.NoError(t, err)
@@ -112,10 +109,6 @@ func TestMigrationTableLockerEnsureFailureUnlocks(t *testing.T) {
 	writeSQLMigration(t, dir, "1_init.sql", "-- +goose Up\nCREATE TABLE t_lock(id INTEGER);\n")
 	require.NoError(t, RunSQLMigrations(ctx, name))
 
-	// 通过触发器制造 ensureProtection 回填失败。
-	require.NoError(t, db.Exec("INSERT INTO versions_audit(batch_id,version_id,filename,checksum,direction,status,duration_ms,error_message,hostname,app_version,executed_at) VALUES ('b1',1,'1_init.sql','h','baseline','success',0,'','host','v',1)").Error)
-	require.NoError(t, db.Exec("CREATE TRIGGER fail_backfill BEFORE INSERT ON versions_baseline BEGIN SELECT RAISE(IGNORE); END").Error)
-
 	target, err := planTarget(ctx, name, ioDiscard{})
 	require.NoError(t, err)
 	store, err := newChecksumStore(target, goose.DialectSQLite3)
@@ -123,10 +116,12 @@ func TestMigrationTableLockerEnsureFailureUnlocks(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 
+	// 模拟持锁后元数据表不可创建，确认仍会解锁。
+	store.table = "missing_schema.versions_checksums"
 	locker := &stubLocker{}
 	wrapped := &migrationTableLocker{inner: locker, store: store}
 	err = wrapped.Lock(ctx, sqlDB)
-	require.ErrorContains(t, err, "baseline backfill incomplete")
+	require.ErrorContains(t, err, "missing_schema")
 	require.False(t, store.lockHeld)
 	require.Equal(t, 1, locker.lockCalls)
 	require.Equal(t, 1, locker.unlockCalls)
@@ -209,14 +204,6 @@ func TestMigrationTableValidationAndOrder(t *testing.T) {
 
 	_, err := SQLMigrationStatusAll(t.Context(), "badtbl")
 	require.ErrorContains(t, err, "invalid migration table")
-}
-
-func TestCreateSQLMigrationMaxLength(t *testing.T) {
-	resetSQLMigrationRegistry(t)
-	dir := t.TempDir()
-	loadMigrationTestConfigWithExtra(t, "maxlen", "", fmt.Sprintf("migrationDir = %q", dir))
-	_, err := CreateSQLMigration("maxlen", "a"+strings.Repeat("b", 128))
-	require.ErrorContains(t, err, "too long")
 }
 
 func TestDSNParsingAndSanitize(t *testing.T) {
@@ -383,7 +370,7 @@ func TestConnMaxIdleTimeAndOnDialErrorCaseInsensitive(t *testing.T) {
 	require.NotPanics(t, func() { assert.Nil(t, dial(panicCfg.Name, panicCfg)) })
 }
 
-func TestAuditIndexesIdempotentAndHistoryLimit(t *testing.T) {
+func TestAuditBatchIndexIdempotent(t *testing.T) {
 	name, db, dir := changeDB(t, "")
 	ctx := t.Context()
 	writeSQLMigration(t, dir, "1_a.sql", "-- +goose Up\nCREATE TABLE a(id INTEGER);\n")
@@ -391,7 +378,7 @@ func TestAuditIndexesIdempotentAndHistoryLimit(t *testing.T) {
 	writeSQLMigration(t, dir, "3_c.sql", "-- +goose Up\nCREATE TABLE c(id INTEGER);\n")
 	require.NoError(t, RunSQLMigrations(ctx, name))
 
-	// 检查审计表自动创建的两个索引存在。
+	// 检查审计表的批次索引。
 	rows, err := db.Raw("PRAGMA index_list('versions_audit')").Rows()
 	require.NoError(t, err)
 	defer rows.Close()
@@ -404,7 +391,6 @@ func TestAuditIndexesIdempotentAndHistoryLimit(t *testing.T) {
 	}
 	require.NoError(t, rows.Err())
 	assert.True(t, indexNames["versions_ab_idx"])
-	assert.True(t, indexNames["versions_ads_idx"])
 
 	// 重复调用 ensureAudit 应幂等无错。
 	target, err := resolveSQLMigration(name)
@@ -414,22 +400,6 @@ func TestAuditIndexesIdempotentAndHistoryLimit(t *testing.T) {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	require.NoError(t, store.ensureAudit(ctx, sqlDB))
-
-	// limit=2 仅输出 2 条并带提示。
-	var out bytes.Buffer
-	require.NoError(t, runMigrationAction(ctx, &out, "history", []string{"limit=2", name}))
-	assert.Equal(t, 2, strings.Count(out.String(), "batch="))
-	assert.Contains(t, out.String(), "showing latest 2 records")
-
-	// limit=0 输出全部 3 条且无截断提示。
-	out.Reset()
-	require.NoError(t, WriteSQLMigrationHistoryLimit(ctx, &out, 0, name))
-	assert.Equal(t, 3, strings.Count(out.String(), "batch="))
-	assert.NotContains(t, out.String(), "showing latest")
-
-	// 非法 limit 应返回错误。
-	require.ErrorContains(t, runMigrationAction(ctx, io.Discard, "history", []string{"limit=-1", name}), "invalid migration history limit")
-	require.ErrorContains(t, runMigrationAction(ctx, io.Discard, "history", []string{"limit=abc", name}), "invalid migration history limit")
 }
 
 func TestLockPoolIfNeededPassthrough(t *testing.T) {

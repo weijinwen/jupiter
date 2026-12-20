@@ -237,9 +237,6 @@ CREATE TABLE IF NOT EXISTS `products` (
   `price` int unsigned NOT NULL DEFAULT 0,
   PRIMARY KEY (`id`)
 );
-
--- +goose Down
-DROP TABLE `products`;
 ```
 
 统一命令入口：
@@ -253,13 +250,13 @@ DROP TABLE `products`;
 ./app --config=config.toml run <task>                  # 执行自定义 worker 任务
 ```
 
-多数据源（多个 MySQL、多个 PostgreSQL 或混合方言）时，为每个 `[jupiter.database.<name>]` 分别配置 `migrationDir`，例如 `database/mysql`、`database/postgres`，每个数据源独立维护自己的 SQL 与版本表。`run`、`status`、`validate`、`plan`、`version` 和 `history` 省略库名时操作全部已注册数据源。筛选参数按配置名精确匹配，未知名称直接报错。
+多数据源（多个 MySQL、多个 PostgreSQL 或混合方言）时，为每个 `[jupiter.database.<name>]` 分别配置 `migrationDir`，例如 `database/mysql`、`database/postgres`，每个数据源独立维护自己的 SQL 与版本表。`run`、`status`、`validate`、`lint` 和 `plan` 省略库名时操作全部已注册数据源。筛选参数按配置名精确匹配，未知名称直接报错。
 
-文件生成使用 `migration:create <描述> <库名>`。指定版本升级、降级和接入已有库分别使用 `migration:up-to <版本> <库名>`、`migration:down-to <版本> <库名>`、`migration:baseline <版本> <库名>`。撤销最近一次迁移使用 `migration:rollback <库名>`。这五个命令均须指定单个数据库。降级会执行 Down，基线只登记版本和校验和，接入前需确认实际结构。
+在迁移目录手动添加 SQL 文件，使用 `migration:validate` 离线校验，使用 `migration:plan` 只读预览。`migration:run` 仅执行待应用文件的 Up。已执行的文件请保留原样，避免校验和不匹配。
 
-使用 `migration:lint` 离线检查 SQL 风险，`migrationLint` 支持 `off`（默认）、`warn` 和 `block`。预检会拒绝 `-- +goose ENVSUB ON`，保障校验和与风险检查覆盖真实 SQL。`migration:rollback-plan [版本] <库名>` 只读预览 Down。升级后新增 `_baseline` 和 `_dirty` 两张元数据表。遇到脏状态时应先停止并发发布，核查数据库并恢复到执行前状态，再按[恢复说明](../../../docs/stores.md#迁移中断与恢复)操作。
+使用 `migration:lint` 离线检查 SQL 风险，`migrationLint` 支持 `off`（默认）、`warn` 和 `block`。预检会拒绝 `-- +goose ENVSUB ON`，保障校验和与风险检查覆盖真实 SQL。遇到脏状态时应先停止并发发布，核查数据库并恢复到执行前状态，再按[恢复说明](../../../docs/stores.md#迁移中断与恢复)操作。
 
-写入命令使用 `<迁移历史表>_audit` 记录执行批次及结果（自动创建 `(batch_id)` 与 `(direction, status)` 索引）。可通过 `migration:history batch=<批次号>` 跨库查询；普通历史查询默认返回最近 200 条，支持 `limit=<N>`（`limit=0` 全量）。详见[迁移命令、基线保护与批次审计](../../../docs/stores.md#迁移命令)。
+`migration:run` 使用 `<迁移历史表>_audit` 记录执行批次及结果（自动创建批次索引）。同一次执行选中的多个库共用一个 `batch_id`。详见[迁移命令与批次审计](../../../docs/stores.md#迁移命令)。
 
 - 已执行的版本记录在 `goose_db_version` 表（或 `migrationTable` 指定表），再次执行会自动跳过。
 - 文件内支持多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`StatementBegin/StatementEnd` 等注解。
