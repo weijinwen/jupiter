@@ -316,10 +316,10 @@ func ConfigKey(key ...string) string {
 
 不同组件对“配置键不存在”的处理不一致：
 
-- **静默回落默认值**：`xgin.RawConfig`、`xhertz.RawConfig` 对 `ErrInvalidKey` 不报错，直接使用 `DefaultConfig()`；`governor.RawConfig` 在 `conf.Get(key) == nil` 时返回默认配置；`xlog.RawConfig` 通过 `UnmarshalWithExpect` 在失败时返回预期默认配置；`xfreecache/v2`、`xgolanglru` 的 `StdConfig` 在缺键时打 warn 并返回默认配置。
-- **panic**：`gorm`、`redis`、`resty`、`meilisearch`、`elasticsearch` 的 `RawConfig` 在 `UnmarshalKey` 返回错误（包括配置节不存在）时直接 panic。
+- **静默回落默认值**：`xgin.RawConfig`、`xhertz.RawConfig` 对 `ErrInvalidKey` 不报错，直接使用 `DefaultConfig()`；`governor.RawConfig` 在 `conf.Get(key) == nil` 时返回默认配置；`xlog.RawConfig` 通过 `UnmarshalWithExpect` 在失败时返回预期默认配置；`redis.RawConfig`、`resty.RawConfig` 忽略 `ErrInvalidKey` 回落默认值（仅格式解析失败时 panic，且因默认 `addr` 为空会在 `Build()` 返回错误）；`xfreecache/v2`、`xgolanglru` 的 `StdConfig` 在缺键时打 warn 并返回默认配置。
+- **panic**：`gorm`、`meilisearch`、`elasticsearch` 的 `RawConfig` 在 `UnmarshalKey` 返回错误（包括配置节不存在）时直接 panic。
 
-因此，在配置文件中漏写 `jupiter.` 前缀时：xgin/xhertz/governor/xlog 会悄悄使用默认值，而 gorm/redis/resty/meilisearch/elasticsearch 会在构建配置时 panic。排查配置不生效时，先确认配置文件表头与组件实际查找的键一致。
+因此，在配置文件中漏写 `jupiter.` 前缀时：xgin/xhertz/governor/xlog 会悄悄使用默认值，redis/resty 会在 `Build()` 时因 `addr` 为空报错，而 gorm/meilisearch/elasticsearch 会在构建配置时 panic。排查配置不生效时，先确认配置文件表头与组件实际查找的键一致。
 
 ### 键名用 camelCase
 

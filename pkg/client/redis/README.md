@@ -5,7 +5,7 @@
 ## 目录
 
 - [配置说明](#配置说明)
-- [功能开关](#功能开关)
+- [功能开关与高级配置](#功能开关与高级配置)
 - [基本键值操作](#基本键值操作)
 - [计数器操作](#计数器操作)
 - [哈希表操作](#哈希表操作)
@@ -19,96 +19,108 @@
 
 ### 基本配置
 
-Redis 客户端的基本配置项如下：
+Redis 客户端基于 `github.com/redis/go-redis/v9` 封装，配置键需带 `jupiter.` 前缀（默认 `[jupiter.redis.default]`）：
 
 ```toml
-[redis.default]
-# Redis 连接地址
-addr = "127.0.0.1:6379"
+[jupiter.redis.default]
+# Redis 连接地址（支持单机、哨兵及集群多节点）
+addr = ["127.0.0.1:6379"]
+# 用户名（Redis 6.0+ ACL）
+username = ""
 # 连接密码
 password = ""
 # 数据库编号
 db = 0
-# 连接池最大空闲连接数
-maxIdle = 10
-# 连接池最大活跃连接数
-maxActive = 100
-# 连接空闲超时时间
-idleTimeout = "80s"
-# 拨号超时时间
-dialTimeout = "200ms"
-# 读取超时时间
-readTimeout = "200ms"
-# 写入超时时间
-writeTimeout = "200ms"
-# 连接失败时的处理方式："panic" 或 "error"
-onDialError = "error"
+# 连接池大小（每个节点）
+poolSize = 200
+# 最小空闲连接数
+minIdleConns = 20
+# 最大空闲/活跃连接与超时（0 表示使用 go-redis 默认）
+maxIdleConns = 0
+maxActiveConns = 0
+poolTimeout = "0s"
+connMaxLifetime = "0s"
+# 连接空闲超时时间（传入 ConnMaxIdleTime）
+idleTimeout = "60s"
+# 拨号/读取/写入超时时间
+dialTimeout = "3s"
+readTimeout = "1s"
+writeTimeout = "1s"
+# 连接失败时的处理方式："panic" 或 "error"（字段 OnDialError 的 toml/json 标签为 level）
+level = "error"
 # 慢查询阈值，0 表示不记录
-slowLogThreshold = "0ms"
+slowThreshold = "0s"
 ```
 
-### 功能开关
-
-Redis 客户端提供了多个功能开关，可以根据需要启用或禁用特定功能：
+### 功能开关与高级配置
 
 ```toml
-[redis.default]
-# 是否启用指标收集
+[jupiter.redis.default]
+# 调试、指标采集与访问日志开关
+debug = false
 enableMetric = false
-# 是否启用链路追踪
-enableTrace = false
-# 是否启用访问日志
 enableAccessLog = false
-# 是否启用哨兵模式
-enableSentinel = false
+
+# Sentinel 哨兵模式（masterName 非空时启用 FailoverClient）
+masterName = ""
+sentinelUsername = ""
+sentinelPassword = ""
+
+# TLS 配置
+enableTLS = false
+tlsCACertFile = ""
+tlsCertFile = ""
+tlsKeyFile = ""
+tlsInsecureSkipVerify = false
 ```
 
 ### 完整配置示例
 
 ```toml
-[redis.default]
-addr = "127.0.0.1:6379"
+[jupiter.redis.default]
+addr = ["127.0.0.1:6379"]
+username = ""
 password = ""
 db = 0
-maxIdle = 10
-maxActive = 100
-idleTimeout = "80s"
-dialTimeout = "200ms"
-readTimeout = "200ms"
-writeTimeout = "200ms"
-onDialError = "error"
-slowLogThreshold = "100ms"
+poolSize = 200
+minIdleConns = 20
+idleTimeout = "60s"
+dialTimeout = "3s"
+readTimeout = "1s"
+writeTimeout = "1s"
+level = "error"
+slowThreshold = "100ms"
 enableMetric = true
-enableTrace = true
 enableAccessLog = true
-enableSentinel = false
 ```
 
 ### 代码中使用配置
 
 ```go
-// 使用默认配置
-client := redis.StdConfig("default").Build()
+// 从配置文件创建单例客户端（推荐）
+client := redis.StdConfig("default").MustSingleton()
 
-// 使用自定义配置
-config := &redis.Config{
-    Addr:               "127.0.0.1:6379",
-    Password:           "",
-    DB:                 0,
-    MaxIdle:            10,
-    MaxActive:          100,
-    IdleTimeout:        80 * time.Second,
-    DialTimeout:        200 * time.Millisecond,
-    ReadTimeout:        200 * time.Millisecond,
-    WriteTimeout:       200 * time.Millisecond,
-    OnDialError:        "error",
-    SlowLogThreshold:   100 * time.Millisecond,
-    EnableMetric:       true,
-    EnableTrace:        true,
-    EnableAccessLog:    true,
-    EnableSentinel:     false,
+// 或者使用自定义配置
+cfg := redis.DefaultConfig()
+cfg.Addr = []string{"127.0.0.1:6379"}
+cfg.Password = ""
+cfg.DB = 0
+cfg.PoolSize = 100
+cfg.MinIdleConns = 10
+cfg.IdleTimeout = 60 * time.Second
+cfg.DialTimeout = 3 * time.Second
+cfg.ReadTimeout = 1 * time.Second
+cfg.WriteTimeout = 1 * time.Second
+cfg.OnDialError = "error"
+cfg.SlowLogThreshold = 100 * time.Millisecond
+cfg.EnableMetric = true
+cfg.EnableAccessLog = true
+// 可选：cfg.WithLogger(logger).WithOptions(func(o *goredis.UniversalOptions) { ... })
+client, err := cfg.Build()
+if err != nil {
+    panic(err)
 }
-client := redis.Build(config)
+defer client.Close()
 ```
 
 ## 基本键值操作

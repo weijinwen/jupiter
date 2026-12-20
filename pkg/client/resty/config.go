@@ -15,7 +15,11 @@
 package resty
 
 import (
+	"context"
 	"errors"
+	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-resty/resty/v2"
@@ -65,6 +69,28 @@ type (
 
 		// 重试条件，返回 true 时触发重试，直到达到 RetryCount 次数
 		RetryCondition resty.RetryConditionFunc `json:"-" toml:"-"`
+
+		// 连接池与拨号超时配置
+		MaxIdleConns        int           `json:"maxIdleConns" toml:"maxIdleConns"`
+		MaxIdleConnsPerHost int           `json:"maxIdleConnsPerHost" toml:"maxIdleConnsPerHost"`
+		MaxConnsPerHost     int           `json:"maxConnsPerHost" toml:"maxConnsPerHost"`
+		IdleConnTimeout     time.Duration `json:"idleConnTimeout" toml:"idleConnTimeout"`
+		DialTimeout         time.Duration `json:"dialTimeout" toml:"dialTimeout"`
+		TLSHandshakeTimeout time.Duration `json:"tlsHandshakeTimeout" toml:"tlsHandshakeTimeout"`
+
+		// TLS 与代理配置
+		TLSInsecureSkipVerify bool   `json:"tlsInsecureSkipVerify" toml:"tlsInsecureSkipVerify"`
+		TLSCACertFile         string `json:"tlsCACertFile" toml:"tlsCACertFile"`
+		TLSCertFile           string `json:"tlsCertFile" toml:"tlsCertFile"`
+		TLSKeyFile            string `json:"tlsKeyFile" toml:"tlsKeyFile"`
+		ProxyURL              string `json:"proxyURL" toml:"proxyURL"`
+
+		// 重定向、认证方案与默认安全重试条件
+		MaxRedirects                int    `json:"maxRedirects" toml:"maxRedirects"`
+		AuthScheme                  string `json:"authScheme" toml:"authScheme"`
+		EnableDefaultRetryCondition bool   `json:"enableDefaultRetryCondition" toml:"enableDefaultRetryCondition"`
+
+		clientHooks []func(*resty.Client)
 		// 日志
 		logger *zap.Logger
 		// 配置名称
@@ -84,14 +110,97 @@ func RawConfig(key string) *Config {
 
 	if err := conf.UnmarshalKey(key, &config, conf.TagName("toml")); err != nil {
 		if !errors.Is(err, conf.ErrInvalidKey) {
-			xlog.Jupiter().Panic("unmarshal config", xlog.FieldName(key), xlog.FieldExtMessage(config))
+			xlog.Jupiter().Panic("unmarshal config", xlog.FieldName(key), xlog.FieldExtMessage(config.sanitized()))
 		}
 	}
 
 	if xdebug.IsDevelopmentMode() {
-		xdebug.PrettyJsonPrint(key, config)
+		xdebug.PrettyJsonPrint(key, config.sanitized())
 	}
 	return config
+}
+
+// WithLogger 设置自定义日志器，返回 Config 以便链式调用。
+func (config *Config) WithLogger(logger *zap.Logger) *Config {
+	if logger != nil {
+		config.logger = logger
+	}
+	return config
+}
+
+// WithClientHook 追加自定义 resty.Client 初始化钩子，返回 Config 以便链式调用。
+func (config *Config) WithClientHook(fn func(*resty.Client)) *Config {
+	if fn != nil {
+		config.clientHooks = append(config.clientHooks, fn)
+	}
+	return config
+}
+
+func (config *Config) sanitized() Config {
+	copied := *config
+	if copied.AuthToken != "" {
+		copied.AuthToken = "***"
+	}
+	if copied.Password != "" {
+		copied.Password = "***"
+	}
+	if copied.ProxyURL != "" {
+		copied.ProxyURL = sanitizeProxyURL(copied.ProxyURL)
+	}
+	if len(copied.Headers) > 0 {
+		headers := make(map[string]string, len(copied.Headers))
+		for k, v := range copied.Headers {
+			if isSensitiveHeader(k) && v != "" {
+				headers[k] = "***"
+			} else {
+				headers[k] = v
+			}
+		}
+		copied.Headers = headers
+	}
+	return copied
+}
+
+func sanitizeProxyURL(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "***"
+	}
+	return u.Redacted()
+}
+
+func isIdempotentMethod(method string) bool {
+	switch strings.ToUpper(method) {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodPut, http.MethodDelete:
+		return true
+	default:
+		return false
+	}
+}
+
+// DefaultRetryCondition 默认安全重试条件：
+// 仅对幂等 HTTP 方法（GET/HEAD/OPTIONS/PUT/DELETE）在非上下文取消的网络错误、HTTP 429 或 5xx 时重试。
+func DefaultRetryCondition(r *resty.Response, err error) bool {
+	if r == nil || r.Request == nil || !isIdempotentMethod(r.Request.Method) {
+		return false
+	}
+	if err != nil {
+		if errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+			return false
+		}
+		return true
+	}
+	code := r.StatusCode()
+	return code == http.StatusTooManyRequests || code >= http.StatusInternalServerError
+}
+
+func isSensitiveHeader(key string) bool {
+	switch strings.ToLower(key) {
+	case "authorization", "proxy-authorization", "x-api-key", "api-key", "x-auth-token", "cookie", "set-cookie":
+		return true
+	default:
+		return false
+	}
 }
 
 // DefaultConfig 返回默认配置
@@ -102,11 +211,17 @@ func DefaultConfig() *Config {
 
 		RetryCount:       0,
 		RetryWaitTime:    cast.ToDuration("100ms"),
-		RetryMaxWaitTime: cast.ToDuration("100ms"),
-		Addr:             "",
-		SlowThreshold:    cast.ToDuration("500ms"),
-		Timeout:          cast.ToDuration("3000ms"),
-		EnableAccessLog:  false,
+		RetryMaxWaitTime: cast.ToDuration("2000ms"),
+		Addr:                "",
+		SlowThreshold:       cast.ToDuration("500ms"),
+		Timeout:             cast.ToDuration("3000ms"),
+		EnableAccessLog:     false,
+		MaxIdleConns:        100,
+		MaxIdleConnsPerHost: 100,
+		IdleConnTimeout:     90 * time.Second,
+		DialTimeout:         5 * time.Second,
+		TLSHandshakeTimeout: 5 * time.Second,
+		MaxRedirects:        0,
 
 		logger: xlog.Jupiter().Named(ecode.ModeClientResty),
 		Name:   "default",

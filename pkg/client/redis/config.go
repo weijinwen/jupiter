@@ -1,9 +1,13 @@
 package redis
 
 import (
+	"crypto/tls"
+	"crypto/x509"
 	"errors"
+	"os"
 	"time"
 
+	"github.com/redis/go-redis/v9"
 	"github.com/spf13/cast"
 	"go.uber.org/zap"
 
@@ -70,6 +74,33 @@ type Config struct {
 	// 默认获取锁超时时间，0表示不超时
 	LockDefaultTimeout time.Duration `json:"lockDefaultTimeout" toml:"lockDefaultTimeout"`
 
+	// Sentinel 哨兵模式配置（MasterName 非空时自动启用 FailoverClient）
+	MasterName       string `json:"masterName" toml:"masterName"`
+	SentinelUsername string `json:"sentinelUsername" toml:"sentinelUsername"`
+	SentinelPassword string `json:"sentinelPassword" toml:"sentinelPassword"`
+
+	// TLS 配置
+	EnableTLS             bool   `json:"enableTLS" toml:"enableTLS"`
+	TLSCACertFile         string `json:"tlsCACertFile" toml:"tlsCACertFile"`
+	TLSCertFile           string `json:"tlsCertFile" toml:"tlsCertFile"`
+	TLSKeyFile            string `json:"tlsKeyFile" toml:"tlsKeyFile"`
+	TLSInsecureSkipVerify bool   `json:"tlsInsecureSkipVerify" toml:"tlsInsecureSkipVerify"`
+
+	// 连接池与协议/集群高级配置
+	PoolTimeout     time.Duration `json:"poolTimeout" toml:"poolTimeout"`
+	MaxIdleConns    int           `json:"maxIdleConns" toml:"maxIdleConns"`
+	MaxActiveConns  int           `json:"maxActiveConns" toml:"maxActiveConns"`
+	ConnMaxLifetime time.Duration `json:"connMaxLifetime" toml:"connMaxLifetime"`
+	ClientName      string        `json:"clientName" toml:"clientName"`
+	Protocol        int           `json:"protocol" toml:"protocol"`
+	IsClusterMode   bool          `json:"isClusterMode" toml:"isClusterMode"`
+	ReadOnly        bool          `json:"readOnly" toml:"readOnly"`
+	RouteByLatency  bool          `json:"routeByLatency" toml:"routeByLatency"`
+	RouteRandomly   bool          `json:"routeRandomly" toml:"routeRandomly"`
+	MaxRedirects    int           `json:"maxRedirects" toml:"maxRedirects"`
+
+	optionHooks []func(*redis.UniversalOptions)
+
 	logger *zap.Logger
 	name   string
 }
@@ -111,16 +142,78 @@ func RawConfig(key string) *Config {
 
 	if err := cfg.UnmarshalKey(key, &config, cfg.TagName("toml")); err != nil {
 		if !errors.Is(err, cfg.ErrInvalidKey) {
-			config.logger.Panic("unmarshal config:"+key, xlog.FieldErr(err), xlog.FieldName(key), xlog.FieldExtMessage(config))
+			config.logger.Panic("unmarshal config:"+key, xlog.FieldErr(err), xlog.FieldName(key), xlog.FieldExtMessage(config.sanitized()))
 		}
 	}
 
 	config.name = key
 	if xdebug.IsDevelopmentMode() {
-		xdebug.PrettyJsonPrint(key, config)
+		xdebug.PrettyJsonPrint(key, config.sanitized())
 	}
 
 	return config
+}
+
+// WithLogger 设置自定义日志器，返回 Config 以便链式调用。
+func (config *Config) WithLogger(logger *zap.Logger) *Config {
+	if logger != nil {
+		config.logger = logger
+	}
+	return config
+}
+
+// WithOptions 追加自定义 go-redis UniversalOptions 修改钩子，返回 Config 以便链式调用。
+func (config *Config) WithOptions(fn func(*redis.UniversalOptions)) *Config {
+	if fn != nil {
+		config.optionHooks = append(config.optionHooks, fn)
+	}
+	return config
+}
+
+func (config *Config) sanitized() Config {
+	copied := *config
+	if copied.Password != "" {
+		copied.Password = "***"
+	}
+	if copied.SentinelPassword != "" {
+		copied.SentinelPassword = "***"
+	}
+	return copied
+}
+
+func (config *Config) buildTLSConfig() (*tls.Config, error) {
+	if !config.EnableTLS && config.TLSCACertFile == "" && config.TLSCertFile == "" && config.TLSKeyFile == "" && !config.TLSInsecureSkipVerify {
+		return nil, nil
+	}
+	if (config.TLSCertFile != "") != (config.TLSKeyFile != "") {
+		return nil, errors.New("redis tlsCertFile and tlsKeyFile must both be provided")
+	}
+	tlsCfg := &tls.Config{
+		MinVersion:         tls.VersionTLS12,
+		InsecureSkipVerify: config.TLSInsecureSkipVerify,
+	}
+	if config.TLSCACertFile != "" {
+		cert, err := os.ReadFile(config.TLSCACertFile)
+		if err != nil {
+			return nil, err
+		}
+		pool, err := x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
+		if !pool.AppendCertsFromPEM(cert) {
+			return nil, errors.New("invalid redis CA certificate PEM")
+		}
+		tlsCfg.RootCAs = pool
+	}
+	if config.TLSCertFile != "" && config.TLSKeyFile != "" {
+		pair, err := tls.LoadX509KeyPair(config.TLSCertFile, config.TLSKeyFile)
+		if err != nil {
+			return nil, err
+		}
+		tlsCfg.Certificates = []tls.Certificate{pair}
+	}
+	return tlsCfg, nil
 }
 
 func NewRedis(name string) *Client {

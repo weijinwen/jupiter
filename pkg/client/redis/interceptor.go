@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/fatih/color"
 	"github.com/redis/go-redis/v9"
@@ -138,18 +139,76 @@ func fixedInterceptor(compName string, addr string, config *Config, logger *xlog
 	})
 
 }
+const maxLogValueLen = 256
+
+func truncateLogString(s string, maxLen int) string {
+	if maxLen <= 0 || len(s) <= maxLen {
+		return s
+	}
+	cut := maxLen
+	for cut > 0 && !utf8.RuneStart(s[cut]) {
+		cut--
+	}
+	return s[:cut] + "...(truncated)"
+}
+
+func sanitizeCmdArgs(cmd redis.Cmder) []any {
+	orig := cmd.Args()
+	if len(orig) == 0 {
+		return nil
+	}
+	args := make([]any, len(orig))
+	copy(args, orig)
+
+	name := strings.ToLower(cmd.Name())
+	switch name {
+	case "auth":
+		for i := 1; i < len(args); i++ {
+			args[i] = "***"
+		}
+		return args
+	case "hello":
+		for i := 1; i < len(args); i++ {
+			if s, ok := args[i].(string); ok && strings.EqualFold(s, "auth") {
+				if i+2 < len(args) {
+					args[i+2] = "***"
+					i += 2
+				} else if i+1 < len(args) {
+					args[i+1] = "***"
+					i++
+				}
+			}
+		}
+	}
+
+	for i := 1; i < len(args); i++ {
+		switch v := args[i].(type) {
+		case string:
+			if len(v) > maxLogValueLen {
+				args[i] = truncateLogString(v, maxLogValueLen)
+			}
+		case []byte:
+			if len(v) > maxLogValueLen {
+				args[i] = truncateLogString(string(v), maxLogValueLen)
+			}
+		}
+	}
+	return args
+}
+
 func debugInterceptor(compName string, addr string, config *Config, logger *xlog.Logger) *interceptor {
 
 	return newInterceptor(compName, config, logger).
 		setAfterProcess(func(ctx context.Context, cmd redis.Cmder) error {
 			cost := elapsed(ctx)
 			err := cmd.Err()
+			args := sanitizeCmdArgs(cmd)
 			fmt.Println(xstring.CallerName(6))
 			fmt.Printf("[redis ] %s (%s) :\n", addr, cost) // nolint
 			if err != nil {
-				fmt.Print(color.RedString("# %s %+v, ERR=(%s)\n\n", cmd.Name(), cmd.Args(), err.Error())) // nolint
+				fmt.Print(color.RedString("# %s %+v, ERR=(%s)\n\n", cmd.Name(), args, err.Error())) // nolint
 			} else {
-				fmt.Print(color.YellowString("# %s %+v: %s\n\n", cmd.Name(), cmd.Args(), response(cmd))) // nolint
+				fmt.Print(color.YellowString("# %s %+v: %s\n\n", cmd.Name(), args, response(cmd))) // nolint
 			}
 			return nil
 		}).
@@ -159,10 +218,11 @@ func debugInterceptor(compName string, addr string, config *Config, logger *xlog
 			fmt.Printf("[redis pipeline] %s (%s) :\n", addr, cost) // nolint
 			for _, cmd := range cmds {
 				err := cmd.Err()
+				args := sanitizeCmdArgs(cmd)
 				if err != nil {
-					fmt.Print(color.RedString("* %s %+v, ERR=<%s>\n", cmd.Name(), cmd.Args(), err.Error())) // nolint
+					fmt.Print(color.RedString("* %s %+v, ERR=<%s>\n", cmd.Name(), args, err.Error())) // nolint
 				} else {
-					fmt.Print(color.YellowString("* %s %+v: %s\n", cmd.Name(), cmd.Args(), response(cmd))) // nolint
+					fmt.Print(color.YellowString("* %s %+v: %s\n", cmd.Name(), args, response(cmd))) // nolint
 				}
 			}
 			fmt.Print("  \n") // nolint
@@ -189,8 +249,7 @@ func metricInterceptor(compName string, addr string, config *Config, logger *xlo
 			return nil
 		}).setAfterProcessPipeline(func(ctx context.Context, cmds []redis.Cmder) error {
 		cost := elapsed(ctx)
-		names := strings.ToUpper(getCmdsName(cmds))
-		prome.LibHandleHistogram.WithLabelValues(prome.TypeRedis, names, addr).Observe(cost.Seconds())
+		prome.LibHandleHistogram.WithLabelValues(prome.TypeRedis, "PIPELINE", addr).Observe(cost.Seconds())
 		for _, cmd := range cmds {
 			name := strings.ToUpper(cmd.Name())
 			if cmd.Err() != nil {
@@ -215,7 +274,7 @@ func accessInterceptor(compName string, addr string, config *Config, logger *xlo
 			fields = append(fields, xlog.FieldKey(compName),
 				xlog.FieldMethod(cmd.Name()),
 				xlog.FieldAddr(addr),
-				xlog.Any("req", cmd.Args()),
+				xlog.Any("req", sanitizeCmdArgs(cmd)),
 				xlog.FieldCost(cost))
 
 			// error
@@ -242,7 +301,8 @@ func accessInterceptor(compName string, addr string, config *Config, logger *xlo
 			fields = append(fields, xlog.FieldKey(compName),
 				xlog.FieldType("pipeline"),
 				xlog.FieldMethod(cmd.Name()),
-				xlog.Any("req", cmd.Args()),
+				xlog.FieldAddr(addr),
+				xlog.Any("req", sanitizeCmdArgs(cmd)),
 				xlog.FieldCost(cost))
 
 			// error
@@ -265,26 +325,45 @@ func accessInterceptor(compName string, addr string, config *Config, logger *xlo
 }
 
 func response(cmd redis.Cmder) string {
+	var out string
 	switch recv := cmd.(type) {
 	case *redis.Cmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = fmt.Sprintf("%v", recv.Val())
 	case *redis.StringCmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = recv.Val()
 	case *redis.StatusCmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = recv.Val()
 	case *redis.IntCmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.FloatCmd:
+		out = fmt.Sprintf("%v", recv.Val())
 	case *redis.DurationCmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = fmt.Sprintf("%v", recv.Val())
 	case *redis.BoolCmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = fmt.Sprintf("%v", recv.Val())
 	case *redis.CommandsInfoCmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = fmt.Sprintf("%v", recv.Val())
 	case *redis.StringSliceCmd:
-		return fmt.Sprintf("%v", recv.Val())
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.IntSliceCmd:
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.BoolSliceCmd:
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.FloatSliceCmd:
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.SliceCmd:
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.MapStringStringCmd:
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.ZSliceCmd:
+		out = fmt.Sprintf("%v", recv.Val())
+	case *redis.ScanCmd:
+		keys, cursor := recv.Val()
+		out = fmt.Sprintf("cursor=%d keys=%v", cursor, keys)
 	default:
 		return ""
 	}
+	return truncateLogString(out, maxLogValueLen)
 }
 func getCmdsName(cmds []redis.Cmder) string {
 	cmdNameMap := map[string]bool{}

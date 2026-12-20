@@ -12,9 +12,13 @@ import (
 	"github.com/weijinwen/jupiter/pkg/server/governor"
 )
 
-var instances = sync.Map{}
+var (
+	instances   = sync.Map{}
+	monitorOnce sync.Once
+)
 
 type storeRedis struct {
+	Name   string
 	Client redis.UniversalClient
 }
 
@@ -22,15 +26,27 @@ func init() {
 	governor.HandleFunc("/debug/redis/stats", func(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(stats())
 	})
-	go monitor()
 }
+
+func registerInstance(client *Client, name string) {
+	if client == nil || client.UniversalClient == nil {
+		return
+	}
+	instances.Store(client, &storeRedis{
+		Name:   name,
+		Client: client.UniversalClient,
+	})
+	monitorOnce.Do(func() {
+		go monitor()
+	})
+}
+
 func monitor() {
 	for {
-		instances.Range(func(key, val any) bool {
-			name := key.(string)
+		instances.Range(func(_, val any) bool {
 			obj := val.(*storeRedis)
-			var poolStats *redis.PoolStats
-			poolStats = obj.Client.PoolStats()
+			name := obj.Name
+			poolStats := obj.Client.PoolStats()
 			if poolStats != nil {
 				prome.ClientStatsGauge.Set(float64(poolStats.Hits), prome.TypeRedis, name, "hits")
 				prome.ClientStatsGauge.Set(float64(poolStats.Misses), prome.TypeRedis, name, "misses")
@@ -48,10 +64,9 @@ func monitor() {
 // stats
 func stats() (stats map[string]any) {
 	stats = make(map[string]any)
-	instances.Range(func(key, val any) bool {
-		name := key.(string)
+	instances.Range(func(_, val any) bool {
 		obj := val.(*storeRedis)
-		stats[name] = obj.Client.PoolStats()
+		stats[obj.Name] = obj.Client.PoolStats()
 		return true
 	})
 	return

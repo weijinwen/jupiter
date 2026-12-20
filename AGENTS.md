@@ -49,7 +49,7 @@ golangci-lint run -v                 # 或 make golint
 ## 配置系统（易踩坑）
 
 - 通过 `--config=config.toml` 加载，按扩展名选 TOML/YAML/JSON 解析器；`--watch`（或环境变量 `JUPITER_CONFIG_WATCH`）开启热更新。当前 `flag.Lookup` 仅在值为空时回退环境变量，非空默认值会屏蔽环境变量，建议显式传 `--watch`。
-- **配置键必须带 `jupiter.` 前缀**：组件 `StdConfig(name)` 内部经 `pkg/core/constant/config.go` 的 `ConfigKey` 拼前缀（默认 `"jupiter"`），实际查找 `jupiter.server.hertz` 这类键。配置文件写 `[server.hertz]`（无前缀）会键查找失败：xgin/xhertz 等未显式校验错误的组件会**静默回落默认值**（如配置 `port = 1111`，`xhertz.StdConfig("hertz")` 仍得默认 9092），而 redis/gorm/meilisearch/elasticsearch/resty 等 `RawConfig` 会 panic。正确写法 `[jupiter.server.hertz]`；或代码里 `constant.SetConfigPrefix("")`。
+- **配置键必须带 `jupiter.` 前缀**：组件 `StdConfig(name)` 内部经 `pkg/core/constant/config.go` 的 `ConfigKey` 拼前缀（默认 `"jupiter"`），实际查找 `jupiter.server.hertz` 这类键。配置文件写 `[server.hertz]`（无前缀）会键查找失败：xgin/xhertz 等未显式校验错误的组件会**静默回落默认值**（如配置 `port = 1111`，`xhertz.StdConfig("hertz")` 仍得默认 9092），而 gorm/meilisearch/elasticsearch 等 `RawConfig` 会 panic（`redis`/`resty` 的 `RawConfig` 忽略 `ErrInvalidKey` 回落默认，因 `addr` 为空会在 `Build()` 返回错误）。正确写法 `[jupiter.server.hertz]`；或代码里 `constant.SetConfigPrefix("")`。
   - 例外：`xlog.StdConfig(prefix, name)` 自行传前缀，键为 `{prefix}.logger.{name}`；xlog 初始化还会读取 `{prefix}.logger.default`、`{prefix}.logger.jupiter`，并兼容 `app.logger`。
   - `--config-namespace` flag 只改 `conf.GetOptions.Namespace`（未显式传参时初始为空串），键查找并未使用它，改不了上述前缀。
   - 现状：docs 中配置示例已统一补齐 `jupiter.` 前缀。

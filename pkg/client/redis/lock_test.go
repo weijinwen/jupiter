@@ -280,9 +280,10 @@ func TestLock_Expiration(t *testing.T) {
 	requireRedis(t)
 	ctx := context.Background()
 
-	// 获取一个短过期时间的锁
+	// 获取一个短过期时间的锁（显式关闭自动续约以验证 TTL 自然过期）
 	lock := client.NewDistributedLock("test_expiration", &LockOptions{
-		Expiration: 500 * time.Millisecond,
+		Expiration:       500 * time.Millisecond,
+		DisableAutoRenew: true,
 	})
 
 	err := lock.Lock(ctx)
