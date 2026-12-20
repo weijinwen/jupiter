@@ -39,6 +39,7 @@ func Test_Server(t *testing.T) {
 	c := DefaultConfig()
 	c.Port = 0
 	s := c.MustBuild()
+	t.Cleanup(func() { _ = s.Stop() })
 	stoped := make(chan struct{}, 1)
 	go func() {
 		time.AfterFunc(time.Second, func() {

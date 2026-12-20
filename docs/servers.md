@@ -37,14 +37,15 @@ port = 8080
 mode = "release"                      # debug, release, test
 disableMetric = false
 slowQueryThresholdInMilli = 500
-serviceAddress = ""                   # 预留字段，当前未生效
+serviceAddress = ""                   # 非空时覆盖 Info().Address 中的监听地址
 
-# 超时控制（0 表示不限制；readTimeout 同时用作读 header 超时）
+# 超时控制（0 表示不限制；readHeaderTimeout 为 0 时优先回落 readTimeout，两者皆为 0 时默认 5s 防 Slowloris）
+readHeaderTimeout = "5s"
 readTimeout = "30s"
 writeTimeout = "30s"
 idleTimeout = "60s"
 
-# TLS：certFile 与 keyFile 任一非空即启用 HTTPS，需成对配置；xgin 在 Serve() 启动时加载并校验证书，失败 panic
+# TLS：certFile 与 keyFile 任一非空即启用 HTTPS，需成对配置；在 MustBuild() 构建期先校验（最低 TLS 1.2）再监听，失败 panic 且不泄漏端口
 certFile = ""
 keyFile = ""
 
@@ -67,7 +68,9 @@ maxAge = "12h"
 
 xgin 默认不挂载 CORS 中间件（`allowAllOrigins = false` 且 `allowOrigins` 为空）。需要跨域时在 `[jupiter.server.http.cors]` 中显式配置 `allowOrigins`、`allowOriginFunc` 或 `allowAllOrigins = true`；三者均未配置时会跳过 CORS 中间件（`disableCORS = true` 可强制关闭）。
 
-注意：`serviceAddress` 当前仅在配置结构体中预留，`Info()` 返回的是 listener 实际监听地址。
+`serviceAddress` 非空时覆盖 `Info().Address` 对外服务地址；为空时返回 listener 实际监听地址。
+
+Prometheus 指标采集会对请求头 `AID` 做长度（≤64）与合法字符（`[a-zA-Z0-9._-]`）校验，非法或超长归类为 `"invalid"`；非标准 HTTP Method 归类为 `"OTHER"`，防止高基数攻击。
 
 xgin 的 access/recover 日志通过 jupiter `xlog` 输出；同时构建服务器时会接管 `gin.DefaultWriter` 与 `gin.DefaultErrorWriter`，使 Gin 自身的 debug/warning/error 输出也进入 jupiter 日志管道。
 
@@ -93,7 +96,7 @@ ws := xgin.WebSocketOptions("/ws", func(conn xgin.WebSocketConn, err error) {
 ginServer.Upgrade(ws)
 ```
 
-升级器即 gorilla 的 `*websocket.Upgrader`，可直接设置 `CheckOrigin`、`Subprotocols`、`EnableCompression` 等字段控制握手行为。
+升级器即 gorilla 的 `*websocket.Upgrader`，可直接设置 `CheckOrigin`、`Subprotocols`、`EnableCompression` 等字段控制握手行为。默认配置 `HandshakeTimeout = 10s` 与 `ReadLimit = 1 MiB`（`ReadLimit < 0` 表示不限制）。
 
 #### return 风格 handler（H 包装器）
 
@@ -146,14 +149,14 @@ port = 9092
 mode = "release"                       # debug 映射为 hlog.Debug，其余值（release / test 等）映射为 hlog.Info
 disableMetric = false
 slowQueryThresholdInMilli = 500
-serviceAddress = ""                   # 预留字段，当前未生效
+serviceAddress = ""                   # 非空时覆盖 Info().Address 中的监听地址
 
 # 超时控制（0 表示不限制；Hertz 无独立的读 header 超时）
 readTimeout = "30s"
 writeTimeout = "30s"
 idleTimeout = "60s"
 
-# TLS：certFile 与 keyFile 任一非空即启用 HTTPS；MustBuild() 中通过 WithTLS 加载证书（失败 panic）
+# TLS：certFile 与 keyFile 任一非空即启用 HTTPS，需成对配置；在 MustBuild() 构建期先校验（最低 TLS 1.2）再监听，失败 panic 且不泄漏端口
 certFile = ""
 keyFile = ""
 
@@ -176,7 +179,9 @@ maxAge = "12h"
 
 xhertz 默认不挂载 CORS 中间件（`allowAllOrigins = false` 且 `allowOrigins` 为空）。需要跨域时在 `[jupiter.server.hertz.cors]` 中显式配置 `allowOrigins`、`allowOriginFunc` 或 `allowAllOrigins = true`；三者均未配置时会跳过 CORS 中间件（`disableCORS = true` 可强制关闭）。
 
-注意：`serviceAddress` 当前仅在配置结构体中预留，`Info()` 返回的是 listener 实际监听地址。
+`serviceAddress` 非空时覆盖 `Info().Address` 对外服务地址；为空时返回 listener 实际监听地址。
+
+Prometheus 指标采集同样对 `AID` 请求头（≤64、仅允许 `[a-zA-Z0-9._-]`，否则 `"invalid"`）及非标准 HTTP Method（归类 `"OTHER"`）做了收敛保护。
 
 #### WebSocket
 
@@ -200,9 +205,9 @@ ws := xhertz.WebSocketOptions("/ws", func(conn xhertz.WebSocketConn, err error) 
 hertzServer.Upgrade(ws)
 ```
 
-`WebSocketConn` 即 hertz-contrib/websocket 的 `*Conn`（方法集与 gorilla 兼容）；升级器为 `*HertzUpgrader`，可设置 `CheckOrigin`、`Subprotocols`、`EnableCompression` 等字段。
+`WebSocketConn` 即 hertz-contrib/websocket 的 `*Conn`（方法集与 gorilla 兼容）；升级器为 `*HertzUpgrader`，可设置 `CheckOrigin`、`Subprotocols`、`EnableCompression` 等字段。默认配置 `HandshakeTimeout = 10s` 与 `ReadLimit = 1 MiB`（`ReadLimit < 0` 表示不限制）。
 
-注意：xhertz 始终使用 standard 传输层，`port = 0` 时监听随机会话端口并把实际端口回写到 `config.Port`。
+注意：xhertz 始终使用 standard 传输层，构建期会拷贝配置快照（不修改调用方入参 `config.Port`），`port = 0` 时监听随机端口并可通过 `Info().Address` 获取实际地址。
 
 #### return 风格 handler（H 包装器）
 
@@ -298,13 +303,14 @@ Governor 服务器通过 `governor.HandleFunc` 注册在自定义的 `governor.D
 
 #### 鉴权与安全
 
-鉴权中间件保护 `/configs`、`/debug/config`、`/debug/env`、`/metrics` 以及 `/debug/pprof/`、`/worker/` 前缀下的所有路径。
+鉴权中间件采用**白名单模型**：先对请求路径做 `path.Clean` 规范化，仅 `/health` 公开，其余全部治理端点（含 `/configs`、`/debug/config`、`/debug/env`、`/debug/stats`、`/routes`、`/modInfo`、`/build/info`、`/metrics` 以及 `/debug/pprof/`、`/worker/` 前缀下的所有路径）均受保护。
 
 - 配置了 `authToken`（或环境变量 `JUPITER_GOVERNOR_AUTH_TOKEN`）时，要求请求头 `Authorization: Bearer <token>`，校验失败返回 `401`。
 - 未配置 Token 时，仅允许来自本机回环地址（`127.0.0.1`/`::1`）的请求，否则返回 `403`。
-- 其余接口（如 `/health`、`/build/info`、`/routes`）无需鉴权。
+- `/configs`、`/debug/config` 与 `/debug/env` 默认对敏感键（`password`、`secret`、`token`、`apiKey`、`dsn` 等）脱敏为 `***`。
+- pprof 单次采样时长上限为 `300s`（超过夹紧或返回 `400`），`/debug/pprof/symbol` POST 请求体限制为 `1 MiB`（响应限制 `4 MiB`）。
 
-注意：默认监听 `127.0.0.1`；若改为 `0.0.0.0` 对外暴露，请配置 `authToken` 或通过网络策略限制访问，避免配置与密钥泄露。
+注意：默认监听 `127.0.0.1`；若改为 `0.0.0.0` 对外暴露，请配置 `authToken` 或通过网络策略限制访问。
 
 ## 多服务器支持
 

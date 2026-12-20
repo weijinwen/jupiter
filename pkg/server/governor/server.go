@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"net"
 	"net/http"
+	"path"
 	"strings"
 	"time"
 
@@ -29,9 +30,13 @@ type Server struct {
 }
 
 func newServer(config *Config) *Server {
-	handler := sensitiveAuthMiddleware(config, DefaultServeMux)
+	cfg := *config
+	if cfg.logger == nil {
+		cfg.logger = xlog.Jupiter().With(xlog.FieldMod(ModName))
+	}
+	handler := sensitiveAuthMiddleware(&cfg, DefaultServeMux)
 	httpServer := &http.Server{
-		Addr:              config.Address(),
+		Addr:              cfg.Address(),
 		Handler:           handler,
 		ReadHeaderTimeout: defaultReadHeaderTimeout,
 		ReadTimeout:       defaultReadTimeout,
@@ -41,19 +46,19 @@ func newServer(config *Config) *Server {
 
 	s := &Server{
 		Server: httpServer,
-		Config: config,
+		Config: &cfg,
 	}
-	if !config.Enable {
+	if !cfg.Enable {
 		return s
 	}
 
-	network := config.Network
+	network := cfg.Network
 	if network == "" {
 		network = "tcp4"
 	}
-	listener, err := net.Listen(network, config.Address())
+	listener, err := net.Listen(network, cfg.Address())
 	if err != nil {
-		xlog.Jupiter().Panic("governor start error", xlog.FieldErr(err))
+		cfg.logger.Panic("governor start error", xlog.FieldErr(err))
 	}
 	s.listener = listener
 	return s
@@ -135,16 +140,9 @@ func sensitiveAuthMiddleware(config *Config, next http.Handler) http.Handler {
 	})
 }
 
-func isSensitivePath(path string) bool {
-	switch path {
-	case "/configs", "/debug/config", "/debug/env", "/metrics":
-		return true
-	}
-	if strings.HasPrefix(path, profilingPath) {
-		return true
-	}
-	// 定时任务管理端点：可触发任务执行与启停，按敏感端点保护
-	return strings.HasPrefix(path, "/worker/")
+func isSensitivePath(rawPath string) bool {
+	// 白名单模型：先规范化路径再判定，仅 /health 公开，其余全部治理端点受保护。
+	return path.Clean("/"+rawPath) != "/health"
 }
 
 func validBearerToken(header, token string) bool {

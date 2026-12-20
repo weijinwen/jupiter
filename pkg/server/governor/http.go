@@ -18,6 +18,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"runtime/debug"
+	"slices"
+	"sync"
 
 	"github.com/weijinwen/jupiter/pkg/worker"
 )
@@ -25,13 +27,18 @@ import (
 var (
 	// DefaultServeMux ...
 	DefaultServeMux = http.NewServeMux()
+	routesMu        sync.RWMutex
 	routes          = []string{}
 )
 
 func init() {
 	// 获取全部治理路由
 	HandleFunc("/routes", func(resp http.ResponseWriter, req *http.Request) {
-		_ = json.NewEncoder(resp).Encode(routes)
+		resp.Header().Set("Content-Type", "application/json; charset=utf-8")
+		routesMu.RLock()
+		snapshot := slices.Clone(routes)
+		routesMu.RUnlock()
+		_ = json.NewEncoder(resp).Encode(snapshot)
 	})
 
 	registerProfilingRoutes()
@@ -39,6 +46,7 @@ func init() {
 
 	if info, ok := debug.ReadBuildInfo(); ok {
 		HandleFunc("/modInfo", func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
 			encoder := json.NewEncoder(w)
 			if r.URL.Query().Get("pretty") == "true" {
 				encoder.SetIndent("", "    ")
@@ -50,7 +58,8 @@ func init() {
 
 // HandleFunc ...
 func HandleFunc(pattern string, handler http.HandlerFunc) {
-	// todo: 增加安全管控
 	DefaultServeMux.HandleFunc(pattern, handler)
+	routesMu.Lock()
 	routes = append(routes, pattern)
+	routesMu.Unlock()
 }

@@ -38,18 +38,38 @@ type WebSocketConn interface {
 // WebSocketFunc ..
 type WebSocketFunc func(WebSocketConn, error)
 
+const (
+	defaultWSHandshakeTimeout       = 10 * time.Second
+	defaultWSReadLimit        int64 = 1 << 20
+)
+
 // WebSocket ..
 type WebSocket struct {
 	Pattern string
 	Handler WebSocketFunc
 	*websocket.Upgrader
-	Header http.Header
+	Header    http.Header
+	ReadLimit int64
 }
 
 // Upgrade get upgrage request
 func (ws *WebSocket) Upgrade(w http.ResponseWriter, r *http.Request) {
-	conn, err := ws.Upgrader.Upgrade(w, r, ws.Header)
+	if ws == nil || ws.Handler == nil {
+		return
+	}
+	upgrader := ws.Upgrader
+	if upgrader == nil {
+		upgrader = &websocket.Upgrader{HandshakeTimeout: defaultWSHandshakeTimeout}
+	}
+	var header http.Header
+	if ws.Header != nil {
+		header = ws.Header.Clone()
+	}
+	conn, err := upgrader.Upgrade(w, r, header)
 	if err == nil {
+		if ws.ReadLimit > 0 {
+			conn.SetReadLimit(ws.ReadLimit)
+		}
 		defer conn.Close()
 	}
 	ws.Handler(conn, err)
@@ -61,9 +81,10 @@ type WebSocketOption func(*WebSocket)
 // WebSocketOptions ..
 func WebSocketOptions(pattern string, handler WebSocketFunc, opts ...WebSocketOption) *WebSocket {
 	ws := &WebSocket{
-		Pattern:  pattern,
-		Handler:  handler,
-		Upgrader: &websocket.Upgrader{},
+		Pattern:   pattern,
+		Handler:   handler,
+		Upgrader:  &websocket.Upgrader{HandshakeTimeout: defaultWSHandshakeTimeout},
+		ReadLimit: defaultWSReadLimit,
 	}
 	for _, opt := range opts {
 		opt(ws)

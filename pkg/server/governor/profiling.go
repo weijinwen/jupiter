@@ -20,8 +20,10 @@ import (
 )
 
 const (
-	profilingPath     = "/debug/pprof/"
-	maxProfileSeconds = (1<<63 - 1) / time.Second
+	profilingPath          = "/debug/pprof/"
+	maxProfileSeconds      = 300
+	maxSymbolBodyBytes     = 1 << 20
+	maxSymbolResponseBytes = 4 << 20
 )
 
 // Use the runtime APIs directly so profiling is registered only on the governor mux.
@@ -92,10 +94,13 @@ func serveRuntimeProfile(w http.ResponseWriter, r *http.Request) {
 }
 
 func profileDuration(seconds float64, fallback time.Duration) time.Duration {
-	if seconds > 0 && seconds <= float64(maxProfileSeconds) {
-		return time.Duration(seconds * float64(time.Second))
+	if seconds <= 0 {
+		return fallback
 	}
-	return fallback
+	if seconds > float64(maxProfileSeconds) {
+		return time.Duration(maxProfileSeconds) * time.Second
+	}
+	return time.Duration(seconds * float64(time.Second))
 }
 
 func serveTimedProfile(w http.ResponseWriter, r *http.Request, name string, duration time.Duration, start func(io.Writer) error, stop func()) {
@@ -116,7 +121,7 @@ func serveProfileSymbols(w http.ResponseWriter, r *http.Request) {
 
 	var input io.Reader = strings.NewReader(r.URL.RawQuery)
 	if r.Method == http.MethodPost {
-		input = r.Body
+		input = io.LimitReader(r.Body, maxSymbolBodyBytes)
 	}
 
 	// Read the request before transmitting the response to support HTTP/1 connections.
@@ -124,6 +129,9 @@ func serveProfileSymbols(w http.ResponseWriter, r *http.Request) {
 	result.WriteString("num_symbols: 1\n")
 	reader := bufio.NewReader(input)
 	for {
+		if result.Len() >= maxSymbolResponseBytes {
+			break
+		}
 		word, readErr := reader.ReadSlice('+')
 		pc, parseErr := strconv.ParseUint(strings.TrimSuffix(string(word), "+"), 0, 64)
 		if parseErr == nil && pc != 0 {

@@ -15,6 +15,7 @@
 package governor
 
 import (
+	"context"
 	"runtime"
 	"sync"
 	"time"
@@ -76,20 +77,27 @@ var statsCache struct {
 
 // collectStatsCached 缓存 1 秒内的采样结果，避免重复请求阻塞在 CPU 采样。
 func collectStatsCached() *SystemStats {
+	return collectStatsCachedContext(context.Background())
+}
+
+// collectStatsCachedContext 支持传入 ctx 在请求取消时中断 CPU 采样，且不将取消后的结果写入缓存。
+func collectStatsCachedContext(ctx context.Context) *SystemStats {
 	statsCache.mu.Lock()
 	defer statsCache.mu.Unlock()
 
 	if statsCache.stats != nil && time.Since(statsCache.at) < statsCacheTTL {
 		return statsCache.stats
 	}
-	stats := collectStats()
-	statsCache.stats = stats
-	statsCache.at = time.Now()
+	stats := collectStats(ctx)
+	if ctx.Err() == nil {
+		statsCache.stats = stats
+		statsCache.at = time.Now()
+	}
 	return stats
 }
 
 // collectStats 采集系统运行时监控信息。
-func collectStats() *SystemStats {
+func collectStats(ctx context.Context) *SystemStats {
 	stats := &SystemStats{
 		Hostname:     pkg.HostName(),
 		GoVersion:    pkg.GoVersion(),
@@ -100,8 +108,8 @@ func collectStats() *SystemStats {
 		NumGoroutine: runtime.NumGoroutine(),
 	}
 
-	// CPU 使用率（采样 1 秒，取所有核心的平均值）
-	if percents, err := cpu.Percent(time.Second, false); err == nil && len(percents) > 0 {
+	// CPU 使用率（采样 1 秒，取所有核心的平均值，支持 ctx 取消）
+	if percents, err := cpu.PercentWithContext(ctx, time.Second, false); err == nil && len(percents) > 0 {
 		stats.CPUUsage = percents[0]
 	}
 

@@ -16,10 +16,10 @@ package xhertz
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"time"
 
-	"github.com/pkg/errors"
 	"github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
 	"github.com/weijinwen/jupiter/pkg/core/ecode"
@@ -82,7 +82,7 @@ func StdConfig(name string) *Config {
 func RawConfig(key string) *Config {
 	var config = DefaultConfig()
 	if err := conf.UnmarshalKey(key, &config); err != nil &&
-		errors.Cause(err) != conf.ErrInvalidKey {
+		!errors.Is(err, conf.ErrInvalidKey) {
 		config.logger.Panic("http server parse config panic", xlog.FieldErrKind(ecode.ErrKindUnmarshalConfigErr), xlog.FieldErr(err), xlog.FieldKey(key), xlog.FieldValueAny(config))
 	}
 	return config
@@ -118,12 +118,25 @@ func (config *Config) enableTLS() bool {
 
 // loadTLS 在构建期加载并校验证书，失败即 panic（与端口占用直接退出的语义一致）
 func (config *Config) loadTLS() *tls.Config {
+	logger := config.logger
+	if logger == nil {
+		logger = xlog.Jupiter().With(xlog.FieldMod(ModName))
+	}
+	if config.CertFile == "" || config.KeyFile == "" {
+		logger.Panic("load hertz tls cert err: certFile and keyFile must be provided together",
+			xlog.FieldErrKind(ecode.ErrKindAny),
+			xlog.String("certFile", config.CertFile),
+			xlog.String("keyFile", config.KeyFile))
+	}
 	cert, err := tls.LoadX509KeyPair(config.CertFile, config.KeyFile)
 	if err != nil {
-		config.logger.Panic("load hertz tls cert err", xlog.FieldErrKind(ecode.ErrKindAny), xlog.FieldErr(err),
+		logger.Panic("load hertz tls cert err", xlog.FieldErrKind(ecode.ErrKindAny), xlog.FieldErr(err),
 			xlog.FieldKey("certFile"), xlog.String("certFile", config.CertFile))
 	}
-	return &tls.Config{Certificates: []tls.Certificate{cert}}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
 }
 
 // Build create server instance, then initialize it with necessary interceptor
@@ -133,7 +146,7 @@ func (config *Config) MustBuild() *Server {
 	if !config.DisableMetric {
 		server.Use(metricServerInterceptor())
 	}
-	server.Use(recoverMiddleware(config.logger, config.SlowQueryThresholdInMilli))
+	server.Use(recoverMiddleware(server.config.logger, server.config.SlowQueryThresholdInMilli))
 	if !config.DisableCORS && corsEnabled(config.Cors) {
 		server.Use(corsMiddleware(config.Cors))
 	}

@@ -42,6 +42,37 @@ func recoverMiddleware(logger *xlog.Logger, slowQueryThresholdInMilli int64) gin
 	}
 }
 
+const maxMetricAIDLen = 64
+
+func sanitizeMetricAID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > maxMetricAIDLen {
+		return "invalid"
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return "invalid"
+		}
+	}
+	return raw
+}
+
+func sanitizeMetricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodConnect,
+		http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
 func metricServerInterceptor() gin.HandlerFunc {
 	return func(c *gin.Context) {
 		beg := time.Now()
@@ -50,8 +81,8 @@ func metricServerInterceptor() gin.HandlerFunc {
 			if path == "" {
 				path = "unknown"
 			}
-			method := c.Request.Method + "." + path
-			aid := extractAID(c)
+			method := sanitizeMetricMethod(c.Request.Method) + "." + path
+			aid := sanitizeMetricAID(extractAID(c))
 			metric.ServerHandleHistogram.Observe(time.Since(beg).Seconds(), metric.TypeHTTP, method, aid)
 			metric.ServerHandleCounter.Inc(metric.TypeHTTP, method, aid, http.StatusText(c.Writer.Status()))
 		}()

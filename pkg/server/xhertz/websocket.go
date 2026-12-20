@@ -15,8 +15,15 @@
 package xhertz
 
 import (
+	"time"
+
 	hzapp "github.com/cloudwego/hertz/pkg/app"
 	hzws "github.com/hertz-contrib/websocket"
+)
+
+const (
+	defaultWSHandshakeTimeout       = 10 * time.Second
+	defaultWSReadLimit        int64 = 1 << 20
 )
 
 // WebSocketConn websocket conn，API 与 gorilla/websocket 的 *Conn 兼容
@@ -30,11 +37,22 @@ type WebSocket struct {
 	Pattern string
 	Handler WebSocketFunc
 	*hzws.HertzUpgrader
+	ReadLimit int64
 }
 
 // Upgrade 将 HTTP 连接升级为 WebSocket；握手失败时以 nil conn 回调 Handler
 func (ws *WebSocket) Upgrade(rc *hzapp.RequestContext) {
-	err := ws.HertzUpgrader.Upgrade(rc, func(conn WebSocketConn) {
+	if ws == nil || ws.Handler == nil {
+		return
+	}
+	upgrader := ws.HertzUpgrader
+	if upgrader == nil {
+		upgrader = &hzws.HertzUpgrader{HandshakeTimeout: defaultWSHandshakeTimeout}
+	}
+	err := upgrader.Upgrade(rc, func(conn WebSocketConn) {
+		if ws.ReadLimit > 0 {
+			conn.SetReadLimit(ws.ReadLimit)
+		}
 		defer conn.Close()
 		ws.Handler(conn, nil)
 	})
@@ -49,9 +67,10 @@ type WebSocketOption func(*WebSocket)
 // WebSocketOptions ..
 func WebSocketOptions(pattern string, handler WebSocketFunc, opts ...WebSocketOption) *WebSocket {
 	ws := &WebSocket{
-		Pattern:         pattern,
-		Handler:         handler,
-		HertzUpgrader:   &hzws.HertzUpgrader{},
+		Pattern:       pattern,
+		Handler:       handler,
+		HertzUpgrader: &hzws.HertzUpgrader{HandshakeTimeout: defaultWSHandshakeTimeout},
+		ReadLimit:     defaultWSReadLimit,
 	}
 	for _, opt := range opts {
 		opt(ws)

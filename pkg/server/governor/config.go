@@ -48,10 +48,19 @@ func RawConfig(key string) *Config {
 	if err := conf.UnmarshalKey(key, &config); err != nil {
 		config.logger.Panic("govern server parse config panic",
 			xlog.FieldErr(err), xlog.FieldKey(key),
-			xlog.FieldValueAny(config),
+			xlog.FieldValueAny(config.sanitized()),
 		)
 	}
 	return config
+}
+
+// sanitized 返回脱敏后的配置副本，避免在日志中暴露 AuthToken。
+func (config *Config) sanitized() *Config {
+	copied := *config
+	if copied.AuthToken != "" {
+		copied.AuthToken = "***"
+	}
+	return &copied
 }
 
 // DefaultConfig represents default config

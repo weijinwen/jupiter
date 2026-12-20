@@ -16,11 +16,11 @@ package xgin
 
 import (
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"time"
 
 	"github.com/gin-gonic/gin"
-	"github.com/pkg/errors"
 	"github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
 	"github.com/weijinwen/jupiter/pkg/core/ecode"
@@ -43,6 +43,8 @@ type Config struct {
 
 	SlowQueryThresholdInMilli int64 `json:"slowQueryThresholdInMilli"`
 
+	// ReadHeaderTimeout 读取请求头超时，0 时优先回落 ReadTimeout，两者均为 0 时默认 5s 防 Slowloris
+	ReadHeaderTimeout time.Duration
 	// ReadTimeout 读请求（含 body）超时，0 表示不限制
 	ReadTimeout time.Duration
 	// WriteTimeout 写响应超时，0 表示不限制
@@ -84,7 +86,7 @@ func StdConfig(name string) *Config {
 func RawConfig(key string) *Config {
 	var config = DefaultConfig()
 	if err := conf.UnmarshalKey(key, &config); err != nil &&
-		errors.Cause(err) != conf.ErrInvalidKey {
+		!errors.Is(err, conf.ErrInvalidKey) {
 		config.logger.Panic("http server parse config panic", xlog.FieldErrKind(ecode.ErrKindUnmarshalConfigErr), xlog.FieldErr(err), xlog.FieldKey(key), xlog.FieldValueAny(config))
 	}
 	return config
@@ -115,7 +117,7 @@ func (config *Config) MustBuild() *Server {
 	if !config.DisableMetric {
 		server.Use(metricServerInterceptor())
 	}
-	server.Use(recoverMiddleware(config.logger, config.SlowQueryThresholdInMilli))
+	server.Use(recoverMiddleware(server.config.logger, server.config.SlowQueryThresholdInMilli))
 	if !config.DisableCORS && corsEnabled(config.Cors) {
 		server.Use(corsMiddleware(config.Cors))
 	}
@@ -135,10 +137,23 @@ func (config *Config) enableTLS() bool {
 
 // loadTLS 在构建期加载并校验证书，失败即 panic（与 listen 失败语义一致）
 func (config *Config) loadTLS() *tls.Config {
+	logger := config.logger
+	if logger == nil {
+		logger = xlog.Jupiter().With(xlog.FieldMod(ModName))
+	}
+	if config.CertFile == "" || config.KeyFile == "" {
+		logger.Panic("load xgin tls cert err: certFile and keyFile must be provided together",
+			xlog.FieldErrKind(ecode.ErrKindAny),
+			xlog.String("certFile", config.CertFile),
+			xlog.String("keyFile", config.KeyFile))
+	}
 	cert, err := tls.LoadX509KeyPair(config.CertFile, config.KeyFile)
 	if err != nil {
-		config.logger.Panic("load xgin tls cert err", xlog.FieldErrKind(ecode.ErrKindAny), xlog.FieldErr(err),
+		logger.Panic("load xgin tls cert err", xlog.FieldErrKind(ecode.ErrKindAny), xlog.FieldErr(err),
 			xlog.FieldKey("certFile"), xlog.String("certFile", config.CertFile))
 	}
-	return &tls.Config{Certificates: []tls.Certificate{cert}}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+	}
 }

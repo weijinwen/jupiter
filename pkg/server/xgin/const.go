@@ -174,7 +174,7 @@ var statusText = map[int]string{
 	StatusRequestHeaderFieldsTooLarge:  "Request Header Fields Too Large",
 	StatusUnavailableForLegalReasons:   "Unavailable For Legal Reasons",
 
-	StatusInternalServerError:           "Internal Server Errord",
+	StatusInternalServerError:           "Internal Server Error",
 	StatusNotImplemented:                "Not Implemented",
 	StatusBadGateway:                    "Bad Gateway",
 	StatusServiceUnavailable:            "Service Unavailable",

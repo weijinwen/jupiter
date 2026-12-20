@@ -15,9 +15,8 @@
 package server
 
 import (
-	"log"
-
 	"github.com/weijinwen/jupiter/pkg/flag"
+	"github.com/weijinwen/jupiter/pkg/xlog"
 )
 
 func init() {
@@ -26,7 +25,9 @@ func init() {
 		Usage:   "--host, print host",
 		Default: "",
 		Action: func(name string, fs *flag.FlagSet) {
-			log.Printf("host flag: %v", fs.String(name))
+			if host := fs.String(name); host != "" {
+				xlog.Jupiter().Info("host flag", xlog.String("host", host))
+			}
 		},
 	})
 }

@@ -16,6 +16,7 @@ package xhertz
 
 import (
 	"context"
+	"crypto/tls"
 	"errors"
 	"net"
 	"sync"
@@ -45,33 +46,46 @@ type Server struct {
 }
 
 func newServer(config *Config) *Server {
-	listener, err := net.Listen("tcp", config.Address())
+	cfg := *config
+	if cfg.logger == nil {
+		cfg.logger = xlog.Jupiter().With(xlog.FieldMod(ModName))
+	}
+
+	// 先校验证书再监听端口，避免 TLS 加载失败时泄漏已占用的 listener。
+	var tlsCfg *tls.Config
+	if cfg.enableTLS() {
+		tlsCfg = cfg.loadTLS()
+	}
+
+	listener, err := net.Listen("tcp", cfg.Address())
 	if err != nil {
-		config.logger.Panic("new xhertz server err",
+		cfg.logger.Panic("new xhertz server err",
 			xlog.FieldErrKind(ecode.ErrKindListenErr), xlog.FieldErr(err))
 	}
-	config.Port = listener.Addr().(*net.TCPAddr).Port
+	if tcpAddr, ok := listener.Addr().(*net.TCPAddr); ok {
+		cfg.Port = tcpAddr.Port
+	}
 
 	// 自定义 listener 必须搭配 standard transporter，netpoll 不支持外部 listener。
 	options := []hzconfig.Option{
 		hzserver.WithListener(listener),
 		hzserver.WithTransport(standard.NewTransporter),
-		hzserver.WithReadTimeout(config.ReadTimeout),
-		hzserver.WithWriteTimeout(config.WriteTimeout),
-		hzserver.WithIdleTimeout(config.IdleTimeout),
+		hzserver.WithReadTimeout(cfg.ReadTimeout),
+		hzserver.WithWriteTimeout(cfg.WriteTimeout),
+		hzserver.WithIdleTimeout(cfg.IdleTimeout),
 	}
-	if config.ShutdownTimeout > 0 {
-		options = append(options, hzserver.WithExitWaitTime(config.ShutdownTimeout))
+	if cfg.ShutdownTimeout > 0 {
+		options = append(options, hzserver.WithExitWaitTime(cfg.ShutdownTimeout))
 	}
-	if config.enableTLS() {
+	if tlsCfg != nil {
 		// WithTLS 会自动切换到 standard 传输层（netpoll 不支持 TLS）
-		options = append(options, hzserver.WithTLS(config.loadTLS()))
+		options = append(options, hzserver.WithTLS(tlsCfg))
 	}
 	h := hzserver.New(options...)
-	newHertzLogger(config.logger, config.Mode)
+	newHertzLogger(cfg.logger, cfg.Mode)
 	return &Server{
 		Hertz:    h,
-		config:   config,
+		config:   &cfg,
 		listener: listener,
 	}
 }
@@ -157,9 +171,13 @@ func (s *Server) Info() *server.ServiceInfo {
 	if s.config.enableTLS() {
 		scheme = "https"
 	}
+	address := xnet.Address(s.listener)
+	if s.config.ServiceAddress != "" {
+		address = s.config.ServiceAddress
+	}
 	info := server.ApplyOptions(
 		server.WithScheme(scheme),
-		server.WithAddress(xnet.Address(s.listener)),
+		server.WithAddress(address),
 		server.WithKind(constant.ServiceProvider),
 		server.WithMetaData("scheme", scheme),
 	)

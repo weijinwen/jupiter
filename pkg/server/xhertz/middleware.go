@@ -16,12 +16,14 @@ package xhertz
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"os"
 	"runtime/debug"
 	"strings"
+	"syscall"
 	"time"
 
 	hzapp "github.com/cloudwego/hertz/pkg/app"
@@ -30,32 +32,76 @@ import (
 	"go.uber.org/zap"
 )
 
+const maxMetricAIDLen = 64
+
+func sanitizeMetricAID(raw string) string {
+	if raw == "" {
+		return ""
+	}
+	if len(raw) > maxMetricAIDLen {
+		return "invalid"
+	}
+	for i := 0; i < len(raw); i++ {
+		c := raw[i]
+		ok := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-'
+		if !ok {
+			return "invalid"
+		}
+	}
+	return raw
+}
+
+func sanitizeMetricMethod(method string) string {
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodPost, http.MethodPut,
+		http.MethodPatch, http.MethodDelete, http.MethodConnect,
+		http.MethodOptions, http.MethodTrace:
+		return method
+	default:
+		return "OTHER"
+	}
+}
+
+func isBrokenPipe(err error) bool {
+	if err == nil {
+		return false
+	}
+	if errors.Is(err, syscall.EPIPE) || errors.Is(err, syscall.ECONNRESET) {
+		return true
+	}
+	var ne *net.OpError
+	if errors.As(err, &ne) {
+		var se *os.SyscallError
+		if errors.As(ne.Err, &se) {
+			msg := strings.ToLower(se.Error())
+			return strings.Contains(msg, "broken pipe") || strings.Contains(msg, "connection reset by peer")
+		}
+	}
+	return false
+}
+
 func recoverMiddleware(logger *xlog.Logger, slowQueryThresholdInMilli int64) hzapp.HandlerFunc {
+	if logger == nil {
+		logger = xlog.Jupiter().With(xlog.FieldMod(ModName))
+	}
 	return func(c context.Context, ctx *hzapp.RequestContext) {
 		beg := time.Now()
-		var brokenPipe bool
 		defer func() {
+			elapsed := time.Since(beg)
 			fields := make([]xlog.Field, 0, 12)
-			fields = append(fields, zap.Float64("cost", time.Since(beg).Seconds()))
+			fields = append(fields, zap.Float64("cost", elapsed.Seconds()))
 			if slowQueryThresholdInMilli > 0 {
-				if cost := int64(time.Since(beg)) / 1e6; cost > slowQueryThresholdInMilli {
+				if cost := int64(elapsed) / 1e6; cost > slowQueryThresholdInMilli {
 					fields = append(fields, zap.Int64("slow", cost))
 				}
 			}
 			if rec := recover(); rec != nil {
-				if ne, ok := rec.(*net.OpError); ok {
-					if se, ok := ne.Err.(*os.SyscallError); ok {
-						msg := strings.ToLower(se.Error())
-						if strings.Contains(msg, "broken pipe") || strings.Contains(msg, "connection reset by peer") {
-							brokenPipe = true
-						}
-					}
-				}
 				err, ok := rec.(error)
 				if !ok {
 					err = fmt.Errorf("%v", rec)
 				}
-				if brokenPipe {
+				if isBrokenPipe(err) {
 					_ = ctx.Error(err)
 					ctx.Abort()
 				} else {
@@ -96,8 +142,8 @@ func metricServerInterceptor() hzapp.HandlerFunc {
 			if path == "" {
 				path = "unknown"
 			}
-			method := string(ctx.Method()) + "." + path
-			aid := string(ctx.GetHeader("AID"))
+			method := sanitizeMetricMethod(string(ctx.Method())) + "." + path
+			aid := sanitizeMetricAID(string(ctx.GetHeader("AID")))
 			metric.ServerHandleHistogram.Observe(time.Since(beg).Seconds(), metric.TypeHTTP, method, aid)
 			metric.ServerHandleCounter.Inc(metric.TypeHTTP, method, aid, http.StatusText(ctx.Response.StatusCode()))
 		}()

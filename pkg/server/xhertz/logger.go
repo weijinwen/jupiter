@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"sync"
 
 	"github.com/cloudwego/hertz/pkg/common/hlog"
 	"github.com/weijinwen/jupiter/pkg/xlog"
@@ -32,16 +33,23 @@ type hertzLogger struct {
 	logger *xlog.Logger
 }
 
+var hlogMu sync.Mutex
+
 // newHertzLogger 构造适配器并接管 hlog 默认与系统 logger。
 // level 按 Mode 语义映射：debug -> Debug，其余 -> Info。
 func newHertzLogger(logger *xlog.Logger, mode string) *hertzLogger {
+	if logger == nil {
+		logger = xlog.Jupiter().With(xlog.FieldMod(ModName))
+	}
 	hl := &hertzLogger{logger: logger}
+	hlogMu.Lock()
 	if mode == "debug" {
 		hlog.SetLevel(hlog.LevelDebug)
 	} else {
 		hlog.SetLevel(hlog.LevelInfo)
 	}
 	hlog.SetLogger(hl)
+	hlogMu.Unlock()
 	return hl
 }
 
