@@ -118,6 +118,8 @@ func (s *Scheduler) reload(ctx context.Context, store *taskStore) error {
 		if !ok {
 			continue
 		}
+		// 清除超时覆盖后应回到本实例默认值，不能沿用旧的动态超时。
+		current.Timeout = s.config.Tasks[name].Timeout
 		next := state.apply(current)
 		s.settings[name] = next
 		if !next.enabled() || next.Spec != current.Spec {

@@ -174,7 +174,8 @@ func handleTaskUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Task string `json:"task"`
+		Task    string  `json:"task"`
+		Timeout *string `json:"timeout"`
 		TaskUpdate
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -187,6 +188,14 @@ func handleTaskUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
 	defer cancel()
+	if req.Timeout != nil {
+		d, err := time.ParseDuration(strings.TrimSpace(*req.Timeout))
+		if err != nil || d < 0 {
+			writeError(w, http.StatusBadRequest, "timeout must be a non-negative duration")
+			return
+		}
+		req.TaskUpdate.Timeout = &d
+	}
 	if err := s.UpdateTask(ctx, req.Task, req.TaskUpdate); err != nil {
 		writeTaskUpdateError(w, err)
 		return
@@ -238,6 +247,68 @@ func handleTaskRun(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, map[string]any{"task": req.Task, "triggered": true, "run_id": id})
 }
 
+func handleTaskReset(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, 405, "method not allowed")
+		return
+	}
+	s := currentScheduler(w)
+	if s == nil {
+		return
+	}
+	var req runRequest
+	if json.NewDecoder(r.Body).Decode(&req) != nil || req.Task == "" {
+		writeError(w, 400, "task is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := s.ResetTask(ctx, req.Task); err != nil {
+		writeTaskUpdateError(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"task": req.Task, "reset": true})
+}
+
+func handleStats(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, 405, "method not allowed")
+		return
+	}
+	s := currentScheduler(w)
+	if s == nil {
+		return
+	}
+	q := r.URL.Query()
+	var start, end int64
+	for key, dst := range map[string]*int64{"start": &start, "end": &end} {
+		if raw := q.Get(key); raw != "" {
+			n, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || n < 0 {
+				writeError(w, 400, "invalid "+key)
+				return
+			}
+			*dst = n
+		}
+	}
+	if end > 0 && start > end {
+		writeError(w, 400, "start must not exceed end")
+		return
+	}
+	if (start != 0 || end != 0) && s.getStore() == nil {
+		writeError(w, 400, "time filters require a task store")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	stats, err := s.Stats(ctx, strings.TrimSpace(q.Get("task")), start, end)
+	if err != nil {
+		writeError(w, 500, "task stats query failed")
+		return
+	}
+	writeOK(w, stats)
+}
+
 // RegisterGovernorHandlers registers worker management routes on the governor's mux.
 func RegisterGovernorHandlers(register func(string, http.HandlerFunc)) {
 	register("/worker/tasks", handleTasks)
@@ -246,6 +317,8 @@ func RegisterGovernorHandlers(register func(string, http.HandlerFunc)) {
 	register("/worker/tasks/update", handleTaskUpdate)
 	register("/worker/tasks/run", handleTaskRun)
 	register("/worker/tasks/stop", handleTaskStop)
+	register("/worker/tasks/reset", handleTaskReset)
+	register("/worker/stats", handleStats)
 	register("/worker/logs/stream", handleStream)
 	register("/worker/logs/detail", handleLogDetail)
 }
@@ -320,6 +393,10 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	id := r.URL.Query().Get("run_id")
 	s.mu.Lock()
 	run := s.active[id]
+	var info RunInfo
+	if run != nil {
+		info = run.RunInfo
+	}
 	s.mu.Unlock()
 	if run == nil {
 		writeError(w, 404, "run not active on this instance")
@@ -340,7 +417,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		}
 		return control.Flush()
 	}
-	if emit("start", run.RunInfo) != nil {
+	if emit("start", info) != nil {
 		return
 	}
 	ticker := time.NewTicker(250 * time.Millisecond)

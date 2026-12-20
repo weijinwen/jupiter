@@ -31,7 +31,9 @@ import (
 // 任务执行状态
 const (
 	// TaskStatusSuccess 执行成功
-	TaskStatusSuccess = "success"
+	TaskStatusSuccess     = "success"
+	TaskStatusRunning     = "running"
+	TaskStatusInterrupted = "interrupted"
 	// TaskStatusFailed 执行失败
 	TaskStatusFailed = "failed"
 	// TaskStatusPanic 执行 panic
@@ -56,6 +58,8 @@ const (
 
 // TaskLog 一次任务执行的日志记录
 type TaskLog struct {
+	HeartbeatAt     int64  `json:"heartbeat_at" gorm:"column:heartbeat_at"`
+	RetryCount      int    `json:"retry_count" gorm:"column:retry_count"`
 	RunID           string `json:"run_id" gorm:"column:run_id"`
 	OutputTruncated bool   `json:"output_truncated" gorm:"column:output_truncated"`
 	ID              uint64 `json:"id" gorm:"column:id;primaryKey;autoIncrement"`
@@ -72,6 +76,7 @@ type TaskLog struct {
 
 // TaskState 常驻任务的持久化调度设置。
 type TaskState struct {
+	TimeoutNS  *int64  `gorm:"column:timeout_ns"`
 	ID         uint64  `gorm:"column:id;primaryKey;autoIncrement"`
 	Task       string  `gorm:"column:task"`
 	Enabled    int8    `gorm:"column:enabled"`
@@ -89,6 +94,10 @@ func newTaskState(name string, config TaskConfig) TaskState {
 }
 
 func (state TaskState) apply(config TaskConfig) TaskConfig {
+	// 无效的手工写入不能把原有的超时保护变成无限等待。
+	if state.TimeoutNS != nil && *state.TimeoutNS >= 0 {
+		config.Timeout = time.Duration(*state.TimeoutNS)
+	}
 	enabled := state.Enabled == 1
 	config.Enable = &enabled
 	if state.Spec != nil {
@@ -201,7 +210,7 @@ func (t *taskStore) migrate() error {
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
   `+"`id`"+` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '主键ID',
   `+"`task`"+` varchar(128) NOT NULL DEFAULT '' COMMENT '任务名',
-  `+"`status`"+` varchar(16) NOT NULL DEFAULT '' COMMENT '执行状态: success/failed/panic/timeout/skipped',
+  `+"`status`"+` varchar(16) NOT NULL DEFAULT '' COMMENT '执行状态',
   `+"`trigger_type`"+` varchar(16) NOT NULL DEFAULT '' COMMENT '触发来源: cron/immediately/manual',
   `+"`start_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '开始时间',
   `+"`end_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '结束时间',
@@ -301,11 +310,26 @@ func (t *taskStore) migrate() error {
 		{t.logTable, "output", outputType},
 		{t.logTable, "run_id", "VARCHAR(64)"},
 		{t.logTable, "output_truncated", "BOOLEAN"},
+		{t.logTable, "heartbeat_at", "BIGINT NOT NULL DEFAULT 0"},
+		{t.logTable, "retry_count", "INTEGER NOT NULL DEFAULT 0"},
+		{t.stateTable, "timeout_ns", "BIGINT"},
 		{t.stateTable, "spec", "TEXT"},
 		{t.stateTable, "concurrent", "BOOLEAN"},
 	} {
 		if err := t.ensureColumn(column.table, column.name, column.definition); err != nil {
 			return err
+		}
+	}
+	// 旧表补齐心跳字段后再建索引，避免每次巡检扫描所有历史日志。
+	index := t.logTable + "_heartbeat_idx"
+	if dialect == "mysql" {
+		index = "idx_status_heartbeat"
+	}
+	migrator := t.db.Migrator()
+	if !migrator.HasIndex(t.logTable, index) {
+		stmt := fmt.Sprintf("CREATE INDEX %s ON %s (status, heartbeat_at)", t.quote(index), logTable)
+		if err := t.db.Exec(stmt).Error; err != nil && !migrator.HasIndex(t.logTable, index) {
+			return fmt.Errorf("create worker heartbeat index: %w", err)
 		}
 	}
 	return nil
@@ -357,7 +381,7 @@ func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64
 	}
 
 	if q.Summary {
-		query = query.Select("id, run_id, task, status, trigger_type, start_at, end_at, duration_ms, " + t.quote("error") + ", output_truncated, create_at")
+		query = query.Select("id, run_id, task, status, trigger_type, start_at, end_at, heartbeat_at, retry_count, duration_ms, " + t.quote("error") + ", output_truncated, create_at")
 	}
 	logs := make([]TaskLog, 0, q.PageSize)
 	err := query.Order("id DESC").
@@ -445,6 +469,13 @@ func (t *taskStore) saveTask(ctx context.Context, name string, config TaskConfig
 		columns = append(columns, "concurrent")
 	}
 	state := newTaskState(name, config)
+	if update == nil || update.Timeout != nil {
+		columns = append(columns, "timeout_ns")
+		if update != nil {
+			ns := int64(config.Timeout)
+			state.TimeoutNS = &ns
+		}
+	}
 	return t.db.WithContext(ctx).Table(t.stateTable).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "task"}},
 		DoUpdates: clause.AssignmentColumns(columns),
@@ -457,13 +488,13 @@ func (t *taskStore) CleanupLogs(ctx context.Context, before int64) (int64, error
 	for {
 		var ids []uint64
 		db := t.db.WithContext(ctx).Table(t.logTable)
-		if err := db.Where("create_at < ?", before).Order("id").Limit(500).Pluck("id", &ids).Error; err != nil {
+		if err := db.Where("create_at < ? AND status <> ?", before, TaskStatusRunning).Order("id").Limit(500).Pluck("id", &ids).Error; err != nil {
 			return total, err
 		}
 		if len(ids) == 0 {
 			return total, nil
 		}
-		res := t.db.WithContext(ctx).Table(t.logTable).Where("id IN ? AND create_at < ?", ids, before).Delete(&TaskLog{})
+		res := t.db.WithContext(ctx).Table(t.logTable).Where("id IN ? AND create_at < ? AND status <> ?", ids, before, TaskStatusRunning).Delete(&TaskLog{})
 		total += res.RowsAffected
 		if res.Error != nil || len(ids) < 500 {
 			return total, res.Error

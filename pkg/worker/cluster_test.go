@@ -77,7 +77,8 @@ func TestDistributedCronSameTick(t *testing.T) {
 	a, b := startScheduler(t, cfg), startScheduler(t, cfg)
 	waitFor(t, 4*time.Second, func() bool {
 		left, right := a.Tasks()[0].LastRun, b.Tasks()[0].LastRun
-		return left != nil && right != nil && (left.Status == TaskStatusSkipped || right.Status == TaskStatusSkipped)
+		return left != nil && right != nil && left.Status != TaskStatusRunning && right.Status != TaskStatusRunning &&
+			(left.Status == TaskStatusSkipped || right.Status == TaskStatusSkipped)
 	}, "both cron callbacks must complete")
 	a.Stop()
 	b.Stop()

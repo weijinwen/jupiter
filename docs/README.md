@@ -17,7 +17,7 @@
 - [日志组件](./xlog.md)
 - [MeiliSearch 存储](./meilisearch.md)
 - [Elasticsearch 存储](./elasticsearch.md)
-- [Worker 命令执行](./worker.md)
+- [Worker 命令执行、定时调度与运行统计](./worker.md)
 
 ## 许可证
 

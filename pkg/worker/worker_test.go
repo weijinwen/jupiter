@@ -26,7 +26,7 @@ func resetRegistry(t *testing.T) {
 	old := registry
 	registry = &commandRegistry{
 		commands:  make(map[string]Command),
-		residents: make(map[string]string),
+		residents: make(map[string]TaskConfig),
 	}
 	t.Cleanup(func() { registry = old })
 }
@@ -200,13 +200,13 @@ func TestChainWithStop(t *testing.T) {
 
 func TestResolveCommandFrom(t *testing.T) {
 	tests := []struct {
-		name     string
-		sub      string
-		subArgs  []string
-		legacy   string
-		wantCmd  string
-		wantOK   bool
-		wantErr  bool
+		name    string
+		sub     string
+		subArgs []string
+		legacy  string
+		wantCmd string
+		wantOK  bool
+		wantErr bool
 	}{
 		{name: "serve", sub: "serve", wantOK: false},
 		{name: "run task", sub: "run", subArgs: []string{"seed-user"}, wantCmd: "seed-user", wantOK: true},

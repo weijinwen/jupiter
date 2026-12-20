@@ -316,7 +316,11 @@ app.RegisterWorker("optimize-db", func(ctx context.Context) error {
 
 ```go
 // 常驻任务：代码写默认 spec，任务多时 TOML 可以完全不写
-worker.RegisterResident(&handler.AiPrintPollCommand{}, "@every 10s")
+worker.RegisterResident(&handler.AiPrintPollCommand{}, "@every 10s",
+    worker.WithDisplayName("打印任务轮询"),
+    worker.WithDescription("查询待处理的打印任务"),
+    worker.WithGroup("打印服务"),
+)
 worker.RegisterResident(&handler.AiPrintQueryCommand{}, "*/1 * * * *")
 
 // 一次性任务：只能用 run <任务名> 触发
@@ -329,13 +333,21 @@ worker.Register(&handler.DetailsSyncToSearchCommand{})
     withSeconds = false      # true 时 cron 表达式按 6 段（含秒）解析，默认 5 段；@every 不受影响
     immediatelyRun = false   # true 时调度器启动后异步立即触发每个启用任务一次
     stopTimeout = "10s"      # 可选，停止时等待在跑任务的上限，默认 10s
+    maxConcurrency = 8       # 单个调度器的并发上限，默认 0 不限制
 
 # 可选：覆盖代码注册的常驻任务
 [jupiter.cron.worker.tasks.aiPrintPoll]
     spec = "*/1 * * * *"     # 非空才覆盖代码默认 spec；留空回退代码默认
     enable = true            # 任务级开关，未配置视为 true；false 可单独关闭该任务
     concurrent = false       # 默认 false：上次未结束则跳过本次触发；true 允许同一任务并发执行
-    timeout = "5m"           # 可选，单次执行超时；不配置则不限制
+    displayName = "打印任务轮询"
+    description = "查询待处理的打印任务"
+    group = "打印服务"
+    timeout = "5m"           # 每次尝试的超时，默认 0 不限制
+    retry = 3                # 首次失败后最多再试 3 次，默认 0
+    retryInterval = "5s"
+    retryBackoff = 2.0
+    retryMaxInterval = "15s"
 
 # 兼容旧写法：一次性命令也可以通过 TOML 补充为常驻任务
 [jupiter.cron.worker.tasks.cleanup-logs]
@@ -345,7 +357,7 @@ worker.Register(&handler.DetailsSyncToSearchCommand{})
 **合并规则**（`Scheduler.Start` 内完成）：
 
 - 代码 `RegisterResident` 注册的常驻任务在全局 `enable = true` 时自动生效，不需要 TOML 条目；任务级默认启用、`concurrent = false`、`timeout = 0`。
-- TOML 与代码同名时按**字段级合并**：`spec` 非空才覆盖代码默认，否则回退代码 spec；`timeout`、`concurrent` 写了才覆盖；`enable = false` 单独关闭该任务。
+- 同名任务的 `spec`、`displayName`、`description`、`group` 优先使用 TOML 非空值，其余沿用注册时的值。展示名为空时显示命令名。分组和展示名不改变调度、日志查询和管理接口使用的命令名。
 - TOML 有、但代码用 `Register` 注册为一次性的命令，仍按旧行为视为常驻任务（spec 只认 TOML）。
 - 同名命令后注册的覆盖前面的：`Register` 会清除常驻标记，`RegisterResident` 会设置/更新常驻标记；`RegisterResident(cmd, "")` 等同一次性命令。
 - 直接构造 `SchedulerConfig.Tasks` 传参时行为一致：与代码注册的常驻任务同名字段级合并，无同名时作为纯 TOML 条目。
@@ -358,6 +370,27 @@ worker.Register(&handler.DetailsSyncToSearchCommand{})
 - **异常处理**：任务执行 panic 会被 recover 并记录堆栈；非法配置（未注册的命令名、空 `spec`、非法表达式）只记 Error 日志并跳过该项，不影响其余任务，也不阻塞启动。
 - **停止**：收到 SIGINT/SIGTERM 时，应用并行关闭调度器和服务器。调度器停止触发新任务，取消在跑任务的上下文，最多等待 `stopTimeout`，超时记 Warn 日志。
 - **分布式调度**使用任务级 `distributed = true`。默认各实例独立执行。旧字段 `distributedTask`、`waitLockTime`、`concurrentDelay` 仍不生效。
+
+### 并发与失败重试
+
+`maxConcurrency` 控制当前调度器所有任务共用的名额，适用于定时、启动和手动触发。达到上限时直接记录 `skipped`，不排队。单任务的 `concurrent = true` 仍受此限制。多个实例各自计算上限。命令行直接调用和 `worker.Execute` 不经过调度器。
+
+只有返回错误或尝试超时才自动重试。每次尝试创建独立的超时上下文，任务需要响应取消信号。整个过程沿用同一 `run_id`，保留并发名额和分布式租约，输出按执行顺序累计。退避期间手动停止或关闭调度器会取消等待。主动取消、跳过、panic 和租约获取失败不会自动重试。有写入副作用的任务应先保证幂等。
+
+上例总共最多尝试 4 次，重试前分别等待 5、10、15 秒。`retryInterval` 默认 1 秒，`retryBackoff` 默认 2，设为 1 表示固定间隔。`retryMaxInterval` 默认取 1 分钟和初始间隔中的较大值。零值采用默认参数。负并发数、负超时、负重试次数、负等待时间、非零倍数小于 1 或上限小于初始间隔会使 `Start` 返回错误。
+
+### 失败告警
+
+应用可在启动调度器之前注册默认回调。只在最终失败、超时、panic 或识别出中断时调用。重试后成功、正常取消和跳过均不会触发。告警回调在执行名额释放后调用，收到的 `TaskLog` 是副本。
+
+```go
+worker.SetFailureHandler(func(ctx context.Context, result worker.TaskLog) {
+    log.Printf("任务 %s 执行 %s 最终状态 %s，重试 %d 次，错误 %s",
+        result.Task, result.RunID, result.Status, result.RetryCount, result.Error)
+})
+```
+
+也可以用 `s.SetFailureHandler(fn)` 单独指定调度器回调，传入 `nil` 恢复应用默认值。回调可能并发运行，应遵守 10 秒的上下文截止时间。框架捕获回调 panic，不改变任务结果。回调不提供持久化投递，接入通知服务时可使用 `run_id` 去重。
 
 ### 编程接口
 
@@ -383,7 +416,9 @@ defer s.Stop()
 - `DefaultScheduler() *Scheduler`：返回生命周期钩子创建的全局调度器（未启动时为 `nil`）。
 - `Tasks() []TaskInfo`：列出全部已注册命令、类型、启用状态、spec、来源与上次执行结果。
 - `SetEnabled(name string, enabled bool) error`：开启/关闭可调度的常驻任务，立即生效。
-- `UpdateTask(ctx context.Context, name string, update TaskUpdate) error`：修改常驻任务的 `Spec`、`Enabled` 或 `Concurrent`。传入指针指定要修改的字段，`nil` 表示沿用当前值。
+- `UpdateTask(ctx context.Context, name string, update TaskUpdate) error`：修改常驻任务的 `Spec`、`Enabled`、`Concurrent`、`Timeout`。仅更新非空指针字段，`Timeout` 的类型为 `*time.Duration`。
+- `ResetTask(ctx, name) error` 恢复代码和 TOML 合并后的默认调度设置，包括启停、表达式、并行和超时。恢复可能重新启用已暂停的任务。
+- `Stats(ctx, task, start, end) ([]TaskStats, error)` 按任务名和开始时间查询统计。空任务名查询全部，时间传 0 表示不限制。
 - `RunOnce(name string) error` 异步触发授权任务。`RunOnceID(name string) (string, error)` 还会返回本次执行的标识。
 - `StopRun(runID string) error` 取消本机某次执行的 context。任务需要检查 `ctx.Done()` 或把 `ctx` 传递给数据库、HTTP 等操作。取消不会暂停后续调度，也不会强制终止 goroutine。
 - `Logs(ctx, LogQuery)`：分页查询任务执行日志。
@@ -432,7 +467,7 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 ### 多实例与故障处理
 
-同一组实例使用相同的 `store`、`tablePrefix`、任务注册、时区和 `distributed` 设置。每次管理修改只写指定字段。本机立即应用，其他实例默认每 5 秒读取一次 `spec`、`enabled` 和 `concurrent`。同步间隔内各实例显示的配置可能不同。
+同一组实例使用相同的 `store`、`tablePrefix`、任务注册、时区和 `distributed` 设置。每次管理修改只写指定字段。本机立即应用，其他实例默认每 5 秒读取一次 `spec`、`enabled`、`concurrent` 和 `timeout_ns`。同步间隔内各实例显示的配置可能不同。
 
 分布式任务使用数据库时间和 30 秒租约，每 10 秒续租一次。续租失败会请求取消任务。释放时核对持有者，过期租约可以重新领取。定时触发按计划时间去重，`@every` 按固定时间边界对齐。启动立即执行在 30 秒内去重。手动触发只争抢租约，不占用下一次计划。开启分布式后即使设置 `concurrent = true` 也保持互斥。进程崩溃、失联或任务忽略取消，都可能造成漏执行或重叠，业务写入仍需幂等。
 
@@ -442,21 +477,27 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 | `retry` | 间隔 1 秒，最多尝试 3 次，仍失败则停止调度 | 同 `stop` |
 | `memory` | 允许按本地默认值运行，本次进程内修改不持久化 | 继续使用最近的设置 |
 
-分布式任务必须配置存储且禁止 `memory`。未配置存储的普通任务仍可在内存中使用。启用日志清理后，启动时和之后每 24 小时按 `create_at` 分批清理，每批最多 500 条。输出采集达到上限后停止追加，结果中的 `output_truncated` 标记截断。
+分布式任务必须配置存储且禁止 `memory`。未配置存储的普通任务仍可在内存中使用。启用日志清理后，启动时和之后每 24 小时按 `create_at` 分批清理，每批最多 500 条，保留所有运行中的记录。输出采集达到上限后停止追加，结果中的 `output_truncated` 标记截断。
 
 ### 数据表
 
 启动时自动创建三张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
 
-- `<prefix>worker_task_logs`：执行日志，字段 `id, run_id, task, status, trigger_type, start_at, end_at, duration_ms, error, output, output_truncated, create_at`。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
-- `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补充 `spec` 和 `concurrent`，已有启停设置会保留。
+- `<prefix>worker_task_logs`：执行日志，字段 `id, run_id, task, status, trigger_type, start_at, end_at, duration_ms, heartbeat_at, retry_count, error, output, output_truncated, create_at`。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
+- `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, timeout_ns, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补列。`timeout_ns` 保存动态超时的纳秒值，NULL 沿用本地配置，0 表示显式取消超时。管理接口拒绝负值，直接写入数据库的负值会被忽略，调度器沿用本地默认超时。
 - `<prefix>worker_task_leases` 保存分布式任务的持有者、到期时间、最近领取的定时周期和启动触发时间。
 
-任务结束时写入一条日志，`status` 取 `success` / `failed` / `panic` / `timeout` / `cancelled` / `skipped`（并发跳过也记录）；`trigger_type` 取 `cron` / `immediately` / `manual`。
+### 运行记录与异常中断
 
-调度器启动时从表中读取 `spec`、`enabled` 和 `concurrent`，已有设置优先于代码和 TOML 默认值。含有分布式任务的调度器保留未注册任务状态，便于滚动升级。其他调度器启动同步时会删除当前代码已不再注册的任务状态，执行日志继续保留。共用一个数据源的应用如果注册了不同的任务，应配置不同的 `tablePrefix`。
+启用存储后，调度器在进入业务代码前插入 `running` 记录，每次重试前更新 `retry_count`。退避期间取消或写入重试次数失败时，尚未开始的尝试不计入最终统计。业务结束后更新同一条记录的耗时、结束时间、输出和最终状态。正常终态有 `success`、`failed`、`panic`、`timeout`、`cancelled`。没有进入业务代码的跳过事件直接写入 `skipped`。触发来源仍为 `cron`、`immediately`、`manual`。无法写入开始记录时，默认阻止业务执行并报告失败，显式使用 `memory` 策略时可以继续。
 
-直接修改上述三个字段会在下一次轮询时生效。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。
+如果带正文的终态更新失败，调度器会在写入时限内再尝试一次，省略输出和原始错误详情，优先保存执行状态。丢弃输出时会设置 `output_truncated`。若数据库持续不可用，仍可能留下未更新的运行记录。
+
+日志表自动创建 `(status, heartbeat_at)` 联合索引。心跳使用数据库时间，每 10 秒刷新一次。启动时和之后每 30 秒检查一次，超过 60 秒未刷新且仍为 `running` 的记录会标为 `interrupted`，以最后心跳估算结束时间。多实例仅由成功更新该记录的实例告警。中断记录不会自动补跑。长时间数据库失联也可能导致误判，迟到的完成事件不会覆盖中断结果。
+
+调度器启动时从表中读取 `spec`、`enabled`、`concurrent` 和 `timeout_ns`，已有设置优先于代码和 TOML 默认值。含有分布式任务的调度器保留未注册任务状态，便于滚动升级。其他调度器启动同步时会删除当前代码已不再注册的任务状态，执行日志继续保留。共用一个数据源的应用如果注册了不同的任务，应配置不同的 `tablePrefix`。
+
+直接修改上述四个字段会在下一次轮询时生效。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。
 
 ### governor 管理端点
 
@@ -479,6 +520,15 @@ curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' \
     -H 'Content-Type: application/json' \
     -d '{"task":"aiPrintPoll","spec":"*/5 * * * *","concurrent":true}'
 
+# 修改超时，传 "0" 可取消超时。只影响后续新执行。
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' -H 'Content-Type: application/json' -d '{"task":"aiPrintPoll","timeout":"90s"}'
+
+# 恢复调度默认值，清除动态超时覆盖
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/reset' -H 'Content-Type: application/json' -d '{"task":"aiPrintPoll"}'
+
+# 查询按任务汇总的统计，可选 task、start 和 end（Unix 秒）
+curl 'http://127.0.0.1:9093/worker/stats?task=aiPrintPoll'
+
 # 手动触发已授权任务，返回 run_id。已受理的执行仍可能因并发限制而跳过。
 curl -X POST 'http://127.0.0.1:9093/worker/tasks/run' \
     -H 'Content-Type: application/json' \
@@ -498,7 +548,21 @@ SSE 从已采集的内容开始，事件依次包含 `start`、增量 `output`�
 
 HTTP 日志列表和任务列表中的已落库结果默认省略正文内容。旧客户端可加 `?includeOutput=true`，也可按需读取详情。Go 接口 `Logs` 默认仍返回正文，设置 `LogQuery.Summary = true` 可跳过读取正文。
 
-任务列表用 `resident` 标记常驻任务，`oneshot` 标记一次性命令。`source` 的值为 `code`、`toml` 或 `code+toml`，表示默认配置来源。只有常驻任务支持修改调度设置。更新请求至少包含 `spec`、`enabled`、`concurrent` 中的一个字段。省略的字段沿用当前值。
+任务列表用 `resident` 标记常驻任务，`oneshot` 标记一次性命令。`source` 的值为 `code`、`toml` 或 `code+toml`，表示默认配置来源。只有常驻任务支持修改调度设置。更新请求至少包含 `spec`、`enabled`、`concurrent`、`timeout` 中的一个字段。省略的字段沿用当前值。任务列表还返回 `display_name`、`description`、`group` 和重试策略，`runs[].retry_count` 显示本次已经重试的次数。
+
+### 统计口径
+
+`GET /worker/stats` 的 `data` 按任务名排序。有存储时统计共享日志，时间过滤按 `start_at`，包含起止秒。已清理日志不参与统计。内存模式仅累计本实例启动以来的数据，不支持按时间过滤。
+
+| 字段 | 含义 |
+| --- | --- |
+| `total`、`running`、`skipped`、`cancelled` | 触发总数及运行中、跳过、取消的次数 |
+| `success`、`failed` | 成功和最终失败数。失败包含普通错误、`panic`、`timeout` 和 `interrupted`，后三项也分别返回 |
+| `retries` | 各次执行的重试次数之和。重试不增加触发总数 |
+| `success_rate` | 成功数除以成功和最终失败总数，返回 0 到 100 的百分数 |
+| `average_duration_ms` | 成功和最终失败的平均总耗时，包含退避时间，单位毫秒 |
+
+运行中、跳过、主动取消均不进入成功率和平均耗时的分母。没有可计入的结果时，两项指标都返回 0。
 
 ## 注意事项
 

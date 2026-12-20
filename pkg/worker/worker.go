@@ -18,6 +18,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"sync"
 	"time"
 
@@ -29,7 +30,7 @@ var (
 	// 全局注册表
 	registry = &commandRegistry{
 		commands:  make(map[string]Command),
-		residents: make(map[string]string),
+		residents: make(map[string]TaskConfig),
 	}
 )
 
@@ -56,8 +57,8 @@ func (f CommandFunc) Run(ctx context.Context) error {
 type commandRegistry struct {
 	mu       sync.RWMutex
 	commands map[string]Command
-	// residents 记录常驻调度命令的默认 cron 表达式（命令名 → spec）
-	residents map[string]string
+	// residents 记录常驻命令的默认表达式和展示信息。
+	residents map[string]TaskConfig
 	manual    map[string]bool
 	cliOnly   map[string]bool
 }
@@ -76,7 +77,13 @@ func (r *commandRegistry) Register(cmd Command) {
 
 // RegisterResident 注册常驻内存调度的命令，spec 为默认的 cron 表达式或 @every。
 // spec 为空时等同注册为一次性命令；同名命令后注册的覆盖前面的。
-func (r *commandRegistry) RegisterResident(cmd Command, spec string) {
+func (r *commandRegistry) RegisterResident(cmd Command, spec string, opts ...ResidentOption) {
+	task := TaskConfig{Spec: spec}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&task)
+		}
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	name := cmd.Name()
@@ -88,9 +95,15 @@ func (r *commandRegistry) RegisterResident(cmd Command, spec string) {
 		return
 	}
 	if r.residents == nil {
-		r.residents = make(map[string]string)
+		r.residents = make(map[string]TaskConfig)
 	}
-	r.residents[name] = spec
+	r.residents[name] = task
+}
+
+func (r *commandRegistry) residentTasks() map[string]TaskConfig {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	return maps.Clone(r.residents)
 }
 
 // residentSpecs 返回常驻调度命令的默认 spec 副本
@@ -99,7 +112,7 @@ func (r *commandRegistry) residentSpecs() map[string]string {
 	defer r.mu.RUnlock()
 	specs := make(map[string]string, len(r.residents))
 	for name, spec := range r.residents {
-		specs[name] = spec
+		specs[name] = spec.Spec
 	}
 	return specs
 }
@@ -221,9 +234,18 @@ func Register(cmd Command) {
 // 配置 [jupiter.cron.worker] enable = true 时，注册的常驻任务会自动被调度；
 // TOML 中同名 tasks.<命令名> 可覆盖 spec/timeout/concurrent/enable。
 // spec 为空时等同注册为一次性命令。
-func RegisterResident(cmd Command, spec string) {
-	registry.RegisterResident(cmd, spec)
+func RegisterResident(cmd Command, spec string, opts ...ResidentOption) {
+	registry.RegisterResident(cmd, spec, opts...)
 }
+
+// ResidentOption 为常驻任务设置展示信息。
+type ResidentOption func(*TaskConfig)
+
+func WithDisplayName(name string) ResidentOption { return func(c *TaskConfig) { c.DisplayName = name } }
+func WithDescription(description string) ResidentOption {
+	return func(c *TaskConfig) { c.Description = description }
+}
+func WithGroup(group string) ResidentOption { return func(c *TaskConfig) { c.Group = group } }
 
 // RegisterFunc 注册函数命令
 func RegisterFunc(name string, fn func(ctx context.Context) error) {

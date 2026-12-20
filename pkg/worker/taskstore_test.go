@@ -136,7 +136,7 @@ func TestSanitizeIdentifier(t *testing.T) {
 	assert.Equal(t, "", sanitizeIdentifier("中文"))
 }
 
-func TestTaskStoreMigrateAddsOutputColumnToLegacyTable(t *testing.T) {
+func TestTaskStoreMigrateUpgradesLegacyTable(t *testing.T) {
 	dsnName := registerTestDB(t)
 
 	// 模拟旧版本建的表（没有 output 列）
@@ -157,6 +157,12 @@ func TestTaskStoreMigrateAddsOutputColumnToLegacyTable(t *testing.T) {
 
 	store, err := newTaskStore(dsnName, "")
 	require.NoError(t, err)
+	for _, column := range []string{"output", "run_id", "output_truncated", "heartbeat_at", "retry_count"} {
+		require.True(t, db.Migrator().HasColumn(store.logTable, column), column)
+	}
+	require.True(t, db.Migrator().HasColumn(store.stateTable, "timeout_ns"))
+	require.True(t, db.Migrator().HasIndex(store.logTable, store.logTable+"_heartbeat_idx"))
+	require.NoError(t, store.migrate())
 
 	ctx := context.Background()
 	now := time.Now().Unix()

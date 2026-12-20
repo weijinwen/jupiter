@@ -14,19 +14,22 @@ import (
 
 // RunInfo 描述本实例正在执行的任务。
 type RunInfo struct {
-	RunID   string    `json:"run_id"`
-	Task    string    `json:"task"`
-	Trigger string    `json:"trigger"`
-	StartAt time.Time `json:"start_at"`
+	RetryCount int       `json:"retry_count"`
+	RunID      string    `json:"run_id"`
+	Task       string    `json:"task"`
+	Trigger    string    `json:"trigger"`
+	StartAt    time.Time `json:"start_at"`
 }
 
 type activeRun struct {
 	RunInfo
-	ctx    context.Context
-	cancel context.CancelFunc
-	output *taskOutput
-	done   chan struct{}
-	slot   int64
+	ctx       context.Context
+	cancel    context.CancelFunc
+	output    *taskOutput
+	done      chan struct{}
+	slot      int64
+	logID     uint64
+	completed bool // guarded by Scheduler.mu
 }
 
 // StopRun 请求取消指定执行。任务应检查 ctx.Done() 并主动返回。
@@ -49,11 +52,6 @@ func (s *Scheduler) executeRun(r *activeRun, task TaskConfig, cmd Command) (stat
 		}
 	}()
 	ctx := r.ctx
-	if task.Timeout > 0 {
-		var cancel context.CancelFunc
-		ctx, cancel = context.WithTimeout(ctx, task.Timeout)
-		defer cancel()
-	}
 	if task.Distributed {
 		store := s.getStore()
 		acquired, err := store.claim(ctx, r, task.Spec)
@@ -86,11 +84,23 @@ func (s *Scheduler) executeRun(r *activeRun, task TaskConfig, cmd Command) (stat
 			}
 		}()
 	}
-	err := ctx.Err()
-	if err == nil {
-		err = executeCommand(ctx, r.Task, cmd)
+	if store := s.getStore(); store != nil {
+		if err := s.beginLog(store, r); err != nil {
+			s.logger.Error("create running log failed", zap.Error(err))
+			if s.config.StoreFailurePolicy != "memory" {
+				return runResult(ctx, err)
+			}
+		} else {
+			finish := make(chan struct{})
+			stopped := make(chan struct{})
+			go func() {
+				defer close(stopped)
+				s.heartbeat(store, r, finish)
+			}()
+			defer func() { close(finish); <-stopped }()
+		}
 	}
-	return runResult(ctx, err)
+	return s.runAttempts(r, task, cmd)
 }
 
 func runResult(ctx context.Context, err error) (string, string) {

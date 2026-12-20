@@ -930,6 +930,7 @@ func TestSchedulerLogsAndLastResult(t *testing.T) {
 	assert.Equal(t, int32(1), atomic.LoadInt32(&calls))
 	require.NotNil(t, beforeInsert)
 	assert.Zero(t, beforeInsert.ID)
+	assert.Equal(t, TaskStatusRunning, beforeInsert.Status)
 	latest := s.Tasks()[0].LastRun
 	require.NotNil(t, latest)
 	assert.NotZero(t, latest.ID)
@@ -1167,7 +1168,7 @@ func TestSchedulerRunOnceManual(t *testing.T) {
 
 	waitFor(t, time.Second, func() bool {
 		logs, _, _ := s.Logs(context.Background(), LogQuery{Task: "manual"})
-		return len(logs) == 1
+		return len(logs) == 1 && logs[0].Status == TaskStatusSuccess
 	}, "manual run log should be written")
 	logs, _, err := s.Logs(context.Background(), LogQuery{Task: "manual"})
 	require.NoError(t, err)
