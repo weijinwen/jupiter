@@ -14,6 +14,8 @@ import (
 
 // RunInfo 描述本实例正在执行的任务。
 type RunInfo struct {
+	InstanceID string    `json:"instance_id"`
+	HostName   string    `json:"hostname"`
 	RetryCount int       `json:"retry_count"`
 	RunID      string    `json:"run_id"`
 	Task       string    `json:"task"`
@@ -157,7 +159,7 @@ func (t *taskStore) claim(ctx context.Context, r *activeRun, spec string) (bool,
 	q := db.Table(t.leaseTable).Where("task = ? AND expires_at <= "+now, r.Task)
 	values := map[string]any{"owner_id": r.RunID, "expires_at": gorm.Expr(now+" + ?", leaseSeconds)}
 	if r.Trigger != TaskTriggerManual {
-		state := db.Table(t.stateTable).Select("1").Where("task = ? AND enabled = 1 AND spec = ?", r.Task, spec)
+		state := db.Table(t.stateTable).Select("1").Where("task = ? AND enabled = 1 AND spec = ? AND distributed = ?", r.Task, spec, true)
 		q = q.Where("EXISTS (?)", state)
 	}
 	switch r.Trigger {

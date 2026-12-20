@@ -20,6 +20,7 @@ import (
 	"crypto/rand"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -74,6 +75,12 @@ type SchedulerConfig struct {
 	LogRetentionDays int `json:"logRetentionDays" toml:"logRetentionDays"`
 	// MaxOutputSize 每次执行最多保留的输出字节数，默认 1 MiB。
 	MaxOutputSize int `json:"maxOutputSize" toml:"maxOutputSize"`
+	// InstanceID 服务器唯一标识，对应 [jupiter.cron.worker].instanceId；
+	// 留空时按 APP_INSTANCE -> POD_NAME -> "<hostname>:<pid>" 自动生成。
+	InstanceID string `json:"instanceId" toml:"instanceId"`
+	// HostName 机器名，对应 [jupiter.cron.worker].hostName；
+	// 留空时按 os.Hostname() -> POD_NAME -> APP_HOST -> "unknown" 自动获取。
+	HostName string `json:"hostName" toml:"hostName"`
 	// TablePrefix 日志表与状态表的表名前缀，默认 m_
 	TablePrefix string `json:"tablePrefix" toml:"tablePrefix"`
 	// Tasks 任务名（即 worker 命令名）到调度配置的映射
@@ -109,14 +116,20 @@ func (c TaskConfig) enabled() bool {
 
 // TaskUpdate 修改常驻任务的调度设置。nil 字段沿用当前值。
 type TaskUpdate struct {
-	Timeout    *time.Duration `json:"-"`
-	Spec       *string        `json:"spec"`
-	Enabled    *bool          `json:"enabled"`
-	Concurrent *bool          `json:"concurrent"`
+	Timeout     *time.Duration `json:"-"`
+	Spec        *string        `json:"spec"`
+	Enabled     *bool          `json:"enabled"`
+	Concurrent  *bool          `json:"concurrent"`
+	Distributed *bool          `json:"distributed"`
+	DisplayName *string        `json:"display_name"`
+	Description *string        `json:"description"`
+	Group       *string        `json:"group"`
 }
 
 // TaskInfo 调度任务信息，供管理接口展示
 type TaskInfo struct {
+	InstanceID       string     `json:"instance_id"`
+	HostName         string     `json:"hostname"`
 	DisplayName      string     `json:"display_name"`
 	Description      string     `json:"description"`
 	Group            string     `json:"group"`
@@ -215,6 +228,8 @@ func NewScheduler(config *SchedulerConfig) *Scheduler {
 	if config.StopTimeout <= 0 {
 		config.StopTimeout = defaultStopTimeout
 	}
+	config.HostName = resolveHostName(config.HostName)
+	config.InstanceID = resolveInstanceID(config.InstanceID, config.HostName)
 	return &Scheduler{
 		config:      config,
 		logger:      xlog.Jupiter(),
@@ -225,6 +240,43 @@ func NewScheduler(config *SchedulerConfig) *Scheduler {
 		lastResults: make(map[string]*TaskLog),
 		memoryStats: make(map[string]*TaskStats),
 	}
+}
+
+func resolveHostName(configured string) string {
+	if v := strings.TrimSpace(configured); v != "" {
+		return v
+	}
+	if h, err := os.Hostname(); err == nil && strings.TrimSpace(h) != "" {
+		return strings.TrimSpace(h)
+	}
+	return cmp.Or(
+		strings.TrimSpace(os.Getenv(constant.EnvPOD_NAME)),
+		strings.TrimSpace(os.Getenv(constant.EnvAppHost)),
+		"unknown",
+	)
+}
+
+func resolveInstanceID(configured, hostName string) string {
+	if v := strings.TrimSpace(configured); v != "" {
+		return v
+	}
+	if v := cmp.Or(
+		strings.TrimSpace(os.Getenv(constant.EnvAppInstance)),
+		strings.TrimSpace(os.Getenv(constant.EnvPOD_NAME)),
+	); v != "" {
+		return v
+	}
+	return fmt.Sprintf("%s:%d", hostName, os.Getpid())
+}
+
+// InstanceID 返回当前调度器实例唯一标识。
+func (s *Scheduler) InstanceID() string {
+	return s.config.InstanceID
+}
+
+// HostName 返回当前调度器所在机器名。
+func (s *Scheduler) HostName() string {
+	return s.config.HostName
 }
 
 // newParser 按 withSeconds 构造 cron 解析器
@@ -509,7 +561,17 @@ func (s *Scheduler) startRun(name, trigger string, entry *scheduledTask, async b
 		return "", fmt.Errorf("command not found or restricted: %s", name)
 	}
 	id := rand.Text()
-	run := &activeRun{RunInfo: RunInfo{RunID: id, Task: name, Trigger: trigger, StartAt: time.Now()}, done: make(chan struct{})}
+	run := &activeRun{
+		RunInfo: RunInfo{
+			InstanceID: s.config.InstanceID,
+			HostName:   s.config.HostName,
+			RunID:      id,
+			Task:       name,
+			Trigger:    trigger,
+			StartAt:    time.Now(),
+		},
+		done: make(chan struct{}),
+	}
 	if trigger == TaskTriggerCron && task.Distributed {
 		run.slot = s.cron.Entry(entry.id).Prev.Unix()
 		if run.slot <= 0 {
@@ -583,6 +645,8 @@ func (s *Scheduler) Tasks() []TaskInfo {
 	infos := make([]TaskInfo, 0, len(names))
 	for _, name := range names {
 		info := TaskInfo{
+			InstanceID:  s.config.InstanceID,
+			HostName:    s.config.HostName,
 			DisplayName: name,
 			Name:        name,
 			Type:        TaskTypeOneShot,
@@ -649,6 +713,16 @@ func (s *Scheduler) Tasks() []TaskInfo {
 	return infos
 }
 
+// Task 返回指定已注册命令的调度信息。
+func (s *Scheduler) Task(name string) (TaskInfo, bool) {
+	for _, info := range s.Tasks() {
+		if info.Name == name {
+			return info, true
+		}
+	}
+	return TaskInfo{}, false
+}
+
 // SetEnabled 启用或暂停常驻任务。
 func (s *Scheduler) SetEnabled(name string, enabled bool) error {
 	return s.UpdateTask(context.Background(), name, TaskUpdate{Enabled: &enabled})
@@ -656,8 +730,10 @@ func (s *Scheduler) SetEnabled(name string, enabled bool) error {
 
 // UpdateTask 保存常驻任务的调度设置，并将修改应用到当前调度器。
 func (s *Scheduler) UpdateTask(ctx context.Context, name string, update TaskUpdate) error {
-	if update.Spec == nil && update.Enabled == nil && update.Concurrent == nil && update.Timeout == nil {
-		return errors.New("spec, enabled, concurrent or timeout is required")
+	if update.Spec == nil && update.Enabled == nil && update.Concurrent == nil &&
+		update.Timeout == nil && update.Distributed == nil &&
+		update.DisplayName == nil && update.Description == nil && update.Group == nil {
+		return errors.New("at least one updatable field is required")
 	}
 	return s.changeTask(ctx, name, &update)
 }
@@ -686,8 +762,10 @@ func (s *Scheduler) changeTask(ctx context.Context, name string, update *TaskUpd
 	}
 	started := s.started
 	previousSpec := task.Spec
+	previousDistributed := task.Distributed
 	if current, ok := s.settings[name]; ok {
 		previousSpec = current.Spec
+		previousDistributed = current.Distributed
 		if update != nil && s.store == nil {
 			task = current
 		}
@@ -734,9 +812,24 @@ func (s *Scheduler) changeTask(ctx context.Context, name string, update *TaskUpd
 		if update.Timeout != nil {
 			task.Timeout = *update.Timeout
 		}
+		if update.Distributed != nil {
+			task.Distributed = *update.Distributed
+		}
+		if update.DisplayName != nil {
+			task.DisplayName = strings.TrimSpace(*update.DisplayName)
+		}
+		if update.Description != nil {
+			task.Description = strings.TrimSpace(*update.Description)
+		}
+		if update.Group != nil {
+			task.Group = strings.TrimSpace(*update.Group)
+		}
 	}
 	if err := task.validatePolicy(); err != nil {
 		return err
+	}
+	if task.Distributed && (s.config.Store == "" || store == nil || s.config.StoreFailurePolicy == "memory") {
+		return errors.New("distributed tasks require store and cannot fall back to memory")
 	}
 	var schedule cron.Schedule
 	if task.enabled() || (update != nil && update.Spec != nil) {
@@ -759,7 +852,7 @@ func (s *Scheduler) changeTask(ctx context.Context, name string, update *TaskUpd
 	if !started || s.stopped {
 		return nil
 	}
-	if !task.enabled() || previousSpec != task.Spec {
+	if !task.enabled() || previousSpec != task.Spec || previousDistributed != task.Distributed {
 		s.detachTaskLocked(name)
 	}
 	if task.enabled() && s.entries[name] == nil {

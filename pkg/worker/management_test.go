@@ -3,10 +3,12 @@ package worker
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -387,4 +389,265 @@ func TestStatsAndRecoverInterrupted(t *testing.T) {
 	removed, err := store.CleanupLogs(ctx, now)
 	require.NoError(t, err)
 	require.EqualValues(t, 5, removed)
+}
+
+func TestDynamicDistributedUpdateAndReset(t *testing.T) {
+	resetRegistry(t)
+	withNoCommand(t)
+	var calls atomic.Int32
+	RegisterFunc("report", func(context.Context) error { calls.Add(1); return nil })
+	dsn := registerTestDB(t)
+	spec := "@every 1h"
+	cfg := &SchedulerConfig{
+		Enable:       true,
+		Store:        dsn,
+		SyncInterval: time.Hour,
+		Tasks:        map[string]TaskConfig{"report": {Spec: spec, Distributed: false}},
+	}
+	a, b := startScheduler(t, cfg), startScheduler(t, cfg)
+	withDefaultScheduler(t, a)
+	mux := http.NewServeMux()
+	RegisterGovernorHandlers(func(path string, h http.HandlerFunc) { mux.HandleFunc(path, h) })
+	post := func(path, body string) int {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest("POST", "/worker/tasks/"+path, bytes.NewBufferString(body)))
+		return rec.Code
+	}
+
+	// 1. 动态开启 distributed：同步到另一实例并对齐 @every 计划时间，触发走租约去重。
+	require.Equal(t, 200, post("update", `{"task":"report","distributed":true}`))
+	require.True(t, a.Tasks()[0].Distributed)
+	require.NoError(t, b.reload(t.Context(), b.getStore()))
+	require.True(t, b.Tasks()[0].Distributed)
+	require.NotNil(t, a.Tasks()[0].NextRunAt)
+	require.NotNil(t, b.Tasks()[0].NextRunAt)
+	require.True(t, a.Tasks()[0].NextRunAt.Equal(*b.Tasks()[0].NextRunAt))
+	a.mu.Lock()
+	entryA := a.entries["report"]
+	a.mu.Unlock()
+	b.mu.Lock()
+	entryB := b.entries["report"]
+	b.mu.Unlock()
+	a.runTask("report", TaskTriggerImmediately, entryA)
+	b.runTask("report", TaskTriggerImmediately, entryB)
+	require.EqualValues(t, 1, calls.Load())
+	require.Equal(t, TaskStatusSkipped, b.Tasks()[0].LastRun.Status)
+
+	// 2. 数据库已开启分布式时，memory 策略实例拒绝启动；未注册任务状态不被误删。
+	memCfg := &SchedulerConfig{
+		Enable:             true,
+		Store:              dsn,
+		StoreFailurePolicy: "memory",
+		Tasks:              map[string]TaskConfig{"report": {Spec: spec, Distributed: false}},
+	}
+	require.Error(t, NewScheduler(memCfg).Start())
+	store := a.getStore()
+	require.NoError(t, store.saveTask(t.Context(), "other_node_task", TaskConfig{Spec: farSpec}, nil))
+	fresh := startScheduler(t, cfg)
+	require.True(t, fresh.Tasks()[0].Distributed)
+	_, err := store.loadTask(t.Context(), "other_node_task")
+	require.NoError(t, err)
+
+	// 3. 动态关闭 distributed：reload 后生效，claim 对非分布式任务返回 false。
+	require.Equal(t, 200, post("update", `{"task":"report","distributed":false}`))
+	require.False(t, a.Tasks()[0].Distributed)
+	require.NoError(t, b.reload(t.Context(), b.getStore()))
+	require.False(t, b.Tasks()[0].Distributed)
+	run := &activeRun{RunInfo: RunInfo{Task: "report", RunID: "stale", Trigger: TaskTriggerCron}, slot: time.Now().Unix()}
+	acquired, err := store.claim(t.Context(), run, spec)
+	require.NoError(t, err)
+	require.False(t, acquired)
+
+	// 4. 先设为 true 再 ResetTask，恢复代码/TOML 默认 false 并同步到其他实例与新启动实例。
+	require.Equal(t, 200, post("update", `{"task":"report","distributed":true}`))
+	require.Equal(t, 200, post("reset", `{"task":"report"}`))
+	require.NoError(t, b.reload(t.Context(), b.getStore()))
+	for _, s := range []*Scheduler{a, b, startScheduler(t, cfg)} {
+		require.False(t, s.Tasks()[0].Distributed)
+	}
+
+	// 5. 无 store 或 memory 策略下禁止动态开启 distributed。
+	for _, restrictedCfg := range []*SchedulerConfig{
+		{Enable: true, Tasks: map[string]TaskConfig{"report": {Spec: farSpec}}},
+		{Enable: true, Store: dsn, StoreFailurePolicy: "memory", Tasks: map[string]TaskConfig{"report": {Spec: farSpec}}},
+	} {
+		s := startScheduler(t, restrictedCfg)
+		withDefaultScheduler(t, s)
+		require.Equal(t, 400, post("update", `{"task":"report","distributed":true}`))
+		require.False(t, s.Tasks()[0].Distributed)
+	}
+}
+
+func TestInstanceIdentityAndDynamicDisplayNameEdit(t *testing.T) {
+	resetRegistry(t)
+	withNoCommand(t)
+	conf.Reset()
+	t.Cleanup(conf.Reset)
+
+	// 1. 验证 TOML 解析 instanceId / hostName 与自动兜底规则。
+	require.NoError(t, conf.LoadFromReader(bytes.NewBufferString(`
+[jupiter.cron.worker]
+enable = true
+instanceId = "worker-a"
+hostName = "node-a"
+`), toml.Unmarshal))
+	cfgFromConf := SchedulerConfigFromConf()
+	require.Equal(t, "worker-a", cfgFromConf.InstanceID)
+	require.Equal(t, "node-a", cfgFromConf.HostName)
+
+	t.Setenv("APP_INSTANCE", "")
+	t.Setenv("POD_NAME", "")
+	auto := NewScheduler(&SchedulerConfig{Enable: true})
+	require.NotEmpty(t, auto.HostName())
+	require.Equal(t, fmt.Sprintf("%s:%d", auto.HostName(), os.Getpid()), auto.InstanceID())
+
+	t.Setenv("APP_INSTANCE", "env-instance-1")
+	envInst := NewScheduler(&SchedulerConfig{Enable: true})
+	require.Equal(t, "env-instance-1", envInst.InstanceID())
+
+	// 2. 验证两台节点写入日志带 instance_id / hostname，支持按 instance_id 筛选。
+	ready := make(chan struct{}, 2)
+	release := make(chan struct{})
+	RegisterResident(&testCommand{name: "report", fn: func(ctx context.Context) error {
+		Writeln(ctx, "hello")
+		select {
+		case ready <- struct{}{}:
+		default:
+		}
+		select {
+		case <-release:
+			return nil
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}}, farSpec, WithDisplayName("默认报表"), WithDescription("默认描述"), WithGroup("默认组"))
+
+	dsn := registerTestDB(t)
+	cfgA := &SchedulerConfig{Enable: true, Store: dsn, InstanceID: "node-a", HostName: "host-a", SyncInterval: time.Hour}
+	cfgB := &SchedulerConfig{Enable: true, Store: dsn, InstanceID: "node-b", HostName: "host-b", SyncInterval: time.Hour}
+	a, b := startScheduler(t, cfgA), startScheduler(t, cfgB)
+	withDefaultScheduler(t, a)
+	mux := http.NewServeMux()
+	RegisterGovernorHandlers(func(path string, h http.HandlerFunc) { mux.HandleFunc(path, h) })
+	requestJSON := func(method, target, body string) (int, map[string]any) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(method, target, bytes.NewBufferString(body)))
+		var out map[string]any
+		require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &out))
+		return rec.Code, out
+	}
+
+	// 手动触发 node-a 并检查 run 响应与运行中 runs[]。
+	code, runResp := requestJSON(http.MethodPost, "/worker/tasks/run", `{"task":"report"}`)
+	require.Equal(t, http.StatusOK, code)
+	runData := runResp["data"].(map[string]any)
+	require.Equal(t, "node-a", runData["instance_id"])
+	require.Equal(t, "host-a", runData["hostname"])
+	<-ready
+
+	infoA, ok := a.Task("report")
+	require.True(t, ok)
+	require.Equal(t, "node-a", infoA.InstanceID)
+	require.Equal(t, "host-a", infoA.HostName)
+	require.Len(t, infoA.Runs, 1)
+	require.Equal(t, "node-a", infoA.Runs[0].InstanceID)
+	require.Equal(t, "host-a", infoA.Runs[0].HostName)
+	close(release)
+	waitFor(t, time.Second, func() bool {
+		info, _ := a.Task("report")
+		return len(info.Runs) == 0 && info.LastRun != nil && info.LastRun.Status == TaskStatusSuccess
+	}, "node-a run should finish")
+
+	// node-b 也执行一次。
+	b.runTask("report", TaskTriggerManual, nil)
+
+	// 默认 Summary 列表与 includeOutput=true 及详情接口都应包含 instance_id / hostname。
+	for _, url := range []string{
+		"/worker/logs?instance_id=node-a",
+		"/worker/logs?instance_id=node-a&includeOutput=true",
+	} {
+		code, resp := requestJSON(http.MethodGet, url, "")
+		require.Equal(t, http.StatusOK, code)
+		data := resp["data"].(map[string]any)
+		require.EqualValues(t, 1, data["total"])
+		list := data["list"].([]any)
+		require.Len(t, list, 1)
+		row := list[0].(map[string]any)
+		require.Equal(t, "node-a", row["instance_id"])
+		require.Equal(t, "host-a", row["hostname"])
+		detailCode, detailResp := requestJSON(http.MethodGet, fmt.Sprintf("/worker/logs/detail?id=%v", row["id"]), "")
+		require.Equal(t, http.StatusOK, detailCode)
+		detail := detailResp["data"].(map[string]any)
+		require.Equal(t, "node-a", detail["instance_id"])
+		require.Equal(t, "host-a", detail["hostname"])
+	}
+
+	// 3. 在线编辑 display_name / description / group，断言接口返回最新完整任务详情并同步到其他实例与新实例。
+	code, updResp := requestJSON(http.MethodPost, "/worker/tasks/update",
+		`{"task":"report","display_name":"新报表","description":"新描述","group":"运营"}`)
+	require.Equal(t, http.StatusOK, code)
+	updData := updResp["data"].(map[string]any)
+	require.Equal(t, "report", updData["task"])
+	require.Equal(t, "report", updData["name"])
+	require.Equal(t, "新报表", updData["display_name"])
+	require.Equal(t, "新描述", updData["description"])
+	require.Equal(t, "运营", updData["group"])
+	require.Equal(t, "node-a", updData["instance_id"])
+	require.Equal(t, "host-a", updData["hostname"])
+
+	require.NoError(t, b.reload(t.Context(), b.getStore()))
+	infoB, ok := b.Task("report")
+	require.True(t, ok)
+	require.Equal(t, "新报表", infoB.DisplayName)
+	require.Equal(t, "新描述", infoB.Description)
+	require.Equal(t, "运营", infoB.Group)
+
+	restarted := startScheduler(t, cfgA)
+	infoR, ok := restarted.Task("report")
+	require.True(t, ok)
+	require.Equal(t, "新报表", infoR.DisplayName)
+	require.Equal(t, "新描述", infoR.Description)
+	require.Equal(t, "运营", infoR.Group)
+
+	// 4. 清空 display_name 时，Tasks() 回落显示命令名。
+	code, clearResp := requestJSON(http.MethodPost, "/worker/tasks/update", `{"task":"report","display_name":""}`)
+	require.Equal(t, http.StatusOK, code)
+	clearData := clearResp["data"].(map[string]any)
+	require.Equal(t, "report", clearData["display_name"])
+
+	// 5. enable 接口也返回最新任务详情。
+	code, enResp := requestJSON(http.MethodPost, "/worker/tasks/enable", `{"task":"report","enabled":false}`)
+	require.Equal(t, http.StatusOK, code)
+	enData := enResp["data"].(map[string]any)
+	require.Equal(t, "report", enData["task"])
+	require.Equal(t, false, enData["enabled"])
+	require.Equal(t, "paused", enData["state"])
+
+	// 6. reset 接口恢复默认展示信息并返回完整任务详情，同步到其他实例与新实例。
+	code, rstResp := requestJSON(http.MethodPost, "/worker/tasks/reset", `{"task":"report"}`)
+	require.Equal(t, http.StatusOK, code)
+	rstData := rstResp["data"].(map[string]any)
+	require.Equal(t, "report", rstData["task"])
+	require.Equal(t, true, rstData["reset"])
+	require.Equal(t, "默认报表", rstData["display_name"])
+	require.Equal(t, "默认描述", rstData["description"])
+	require.Equal(t, "默认组", rstData["group"])
+
+	require.NoError(t, b.reload(t.Context(), b.getStore()))
+	for _, s := range []*Scheduler{a, b, startScheduler(t, cfgA)} {
+		info, _ := s.Task("report")
+		require.Equal(t, "默认报表", info.DisplayName)
+		require.Equal(t, "默认描述", info.Description)
+		require.Equal(t, "默认组", info.Group)
+	}
+
+	// 7. 纯内存模式同样支持编辑 display_name 与 reset 恢复默认。
+	mem := startScheduler(t, &SchedulerConfig{Enable: true, InstanceID: "mem-1", HostName: "mem-host"})
+	withDefaultScheduler(t, mem)
+	code, memUpd := requestJSON(http.MethodPost, "/worker/tasks/update", `{"task":"report","display_name":"内存报表"}`)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "内存报表", memUpd["data"].(map[string]any)["display_name"])
+	code, memRst := requestJSON(http.MethodPost, "/worker/tasks/reset", `{"task":"report"}`)
+	require.Equal(t, http.StatusOK, code)
+	require.Equal(t, "默认报表", memRst["data"].(map[string]any)["display_name"])
 }

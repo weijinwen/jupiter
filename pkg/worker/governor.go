@@ -15,6 +15,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"encoding/json"
 	"errors"
@@ -89,9 +90,10 @@ func handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := LogQuery{
-		Summary: r.URL.Query().Get("includeOutput") != "true",
-		Task:    strings.TrimSpace(r.URL.Query().Get("task")),
-		Status:  strings.TrimSpace(r.URL.Query().Get("status")),
+		Summary:    r.URL.Query().Get("includeOutput") != "true",
+		InstanceID: strings.TrimSpace(cmp.Or(r.URL.Query().Get("instance_id"), r.URL.Query().Get("instanceId"))),
+		Task:       strings.TrimSpace(r.URL.Query().Get("task")),
+		Status:     strings.TrimSpace(r.URL.Query().Get("status")),
 	}
 	if v := r.URL.Query().Get("page"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -135,6 +137,27 @@ type enableRequest struct {
 	Enabled *bool  `json:"enabled"`
 }
 
+type taskActionResponse struct {
+	Task  string `json:"task"`
+	Reset bool   `json:"reset,omitempty"`
+	TaskInfo
+}
+
+func buildTaskActionResponse(s *Scheduler, name string, reset bool) any {
+	info, ok := s.Task(name)
+	if !ok {
+		resp := map[string]any{"task": name}
+		if reset {
+			resp["reset"] = true
+		}
+		return resp
+	}
+	if info.LastRun != nil && info.LastRun.ID != 0 {
+		info.LastRun.Output = ""
+	}
+	return taskActionResponse{Task: name, Reset: reset, TaskInfo: info}
+}
+
 // handleTaskEnable POST /worker/tasks/enable 开启或关闭常驻任务
 func handleTaskEnable(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
@@ -160,7 +183,7 @@ func handleTaskEnable(w http.ResponseWriter, r *http.Request) {
 		writeTaskUpdateError(w, err)
 		return
 	}
-	writeOK(w, map[string]any{"task": req.Task, "enabled": *req.Enabled})
+	writeOK(w, buildTaskActionResponse(s, req.Task, false))
 }
 
 // handleTaskUpdate POST /worker/tasks/update 修改常驻任务的调度设置。
@@ -200,7 +223,7 @@ func handleTaskUpdate(w http.ResponseWriter, r *http.Request) {
 		writeTaskUpdateError(w, err)
 		return
 	}
-	writeOK(w, map[string]any{"task": req.Task})
+	writeOK(w, buildTaskActionResponse(s, req.Task, false))
 }
 
 func writeTaskUpdateError(w http.ResponseWriter, err error) {
@@ -244,7 +267,13 @@ func handleTaskRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeOK(w, map[string]any{"task": req.Task, "triggered": true, "run_id": id})
+	writeOK(w, map[string]any{
+		"task":        req.Task,
+		"triggered":   true,
+		"run_id":      id,
+		"instance_id": s.InstanceID(),
+		"hostname":    s.HostName(),
+	})
 }
 
 func handleTaskReset(w http.ResponseWriter, r *http.Request) {
@@ -267,7 +296,7 @@ func handleTaskReset(w http.ResponseWriter, r *http.Request) {
 		writeTaskUpdateError(w, err)
 		return
 	}
-	writeOK(w, map[string]any{"task": req.Task, "reset": true})
+	writeOK(w, buildTaskActionResponse(s, req.Task, true))
 }
 
 func handleStats(w http.ResponseWriter, r *http.Request) {

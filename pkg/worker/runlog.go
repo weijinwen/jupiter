@@ -1,6 +1,7 @@
 package worker
 
 import (
+	"cmp"
 	"context"
 	"errors"
 	"fmt"
@@ -19,8 +20,11 @@ const (
 func (s *Scheduler) beginLog(store *taskStore, r *activeRun) error {
 	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 	defer cancel()
-	entry := TaskLog{RunID: r.RunID, Task: r.Task, Trigger: r.Trigger, Status: TaskStatusRunning,
-		StartAt: r.StartAt.Unix(), CreateAt: r.StartAt.Unix()}
+	entry := TaskLog{
+		RunID: r.RunID, InstanceID: cmp.Or(r.InstanceID, s.config.InstanceID), HostName: cmp.Or(r.HostName, s.config.HostName),
+		Task: r.Task, Trigger: r.Trigger, Status: TaskStatusRunning,
+		StartAt: r.StartAt.Unix(), CreateAt: r.StartAt.Unix(),
+	}
 	if err := store.db.WithContext(ctx).Raw("SELECT " + store.epoch()).Scan(&entry.HeartbeatAt).Error; err != nil {
 		return err
 	}
@@ -85,9 +89,12 @@ func (s *Scheduler) heartbeat(store *taskStore, r *activeRun, finish <-chan stru
 // recordLog 只有未开始执行的触发（例如并发跳过）或创建记录失败才直接插入终态。
 func (s *Scheduler) recordLog(r *activeRun, status, msg string) TaskLog {
 	end := time.Now()
-	entry := TaskLog{ID: r.logID, RunID: r.RunID, Task: r.Task, Trigger: r.Trigger, Status: status,
+	entry := TaskLog{
+		ID: r.logID, RunID: r.RunID, InstanceID: cmp.Or(r.InstanceID, s.config.InstanceID), HostName: cmp.Or(r.HostName, s.config.HostName),
+		Task: r.Task, Trigger: r.Trigger, Status: status,
 		StartAt: r.StartAt.Unix(), EndAt: end.Unix(), CreateAt: r.StartAt.Unix(),
-		DurationMs: end.Sub(r.StartAt).Milliseconds(), Error: msg, RetryCount: r.RetryCount}
+		DurationMs: end.Sub(r.StartAt).Milliseconds(), Error: msg, RetryCount: r.RetryCount,
+	}
 	if r.output != nil {
 		entry.Output, entry.OutputTruncated = r.output.snapshot(0)
 	}

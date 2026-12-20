@@ -416,8 +416,8 @@ defer s.Stop()
 - `DefaultScheduler() *Scheduler`：返回生命周期钩子创建的全局调度器（未启动时为 `nil`）。
 - `Tasks() []TaskInfo`：列出全部已注册命令、类型、启用状态、spec、来源与上次执行结果。
 - `SetEnabled(name string, enabled bool) error`：开启/关闭可调度的常驻任务，立即生效。
-- `UpdateTask(ctx context.Context, name string, update TaskUpdate) error`：修改常驻任务的 `Spec`、`Enabled`、`Concurrent`、`Timeout`。仅更新非空指针字段，`Timeout` 的类型为 `*time.Duration`。
-- `ResetTask(ctx, name) error` 恢复代码和 TOML 合并后的默认调度设置，包括启停、表达式、并行和超时。恢复可能重新启用已暂停的任务。
+- `UpdateTask(ctx context.Context, name string, update TaskUpdate) error`：修改常驻任务的 `Spec`、`Enabled`、`Concurrent`、`Timeout`、`Distributed`、`DisplayName`、`Description`、`Group`。仅更新非空指针字段，`Timeout` 的类型为 `*time.Duration`；开启 `Distributed` 需要已配置 `store` 且 `storeFailurePolicy` 不能为 `memory`。
+- `ResetTask(ctx, name) error` 恢复代码和 TOML 合并后的默认调度设置，包括启停、表达式、并行、超时、分布式和展示信息（`display_name`、`description`、`group`）。恢复可能重新启用已暂停的任务。
 - `Stats(ctx, task, start, end) ([]TaskStats, error)` 按任务名和开始时间查询统计。空任务名查询全部，时间传 0 表示不限制。
 - `RunOnce(name string) error` 异步触发授权任务。`RunOnceID(name string) (string, error)` 还会返回本次执行的标识。
 - `StopRun(runID string) error` 取消本机某次执行的 context。任务需要检查 `ctx.Done()` 或把 `ctx` 传递给数据库、HTTP 等操作。取消不会暂停后续调度，也不会强制终止 goroutine。
@@ -455,6 +455,8 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
     enable = true
     store = "wechat"        # 复用 [jupiter.database.wechat] 连接，留空则不落库
     tablePrefix = "m_"      # 可选，表名前缀，默认 m_
+    instanceId = "worker-1" # 可选，服务器唯一标识；留空按 APP_INSTANCE -> POD_NAME -> <hostname>:<pid> 生成
+    hostName = "node-01"    # 可选，机器名；留空按 os.Hostname() -> POD_NAME -> APP_HOST -> unknown 获取
     storeFailurePolicy = "stop"
     syncInterval = "5s"     # 同步设置的轮询间隔
     logRetentionDays = 30   # 示例保留 30 天，默认 0 不清理
@@ -467,7 +469,7 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 ### 多实例与故障处理
 
-同一组实例使用相同的 `store`、`tablePrefix`、任务注册、时区和 `distributed` 设置。每次管理修改只写指定字段。本机立即应用，其他实例默认每 5 秒读取一次 `spec`、`enabled`、`concurrent` 和 `timeout_ns`。同步间隔内各实例显示的配置可能不同。
+同一组实例使用相同的 `store`、`tablePrefix`、任务注册、时区。每次管理修改只写指定字段。本机立即应用，其他实例默认每 5 秒读取一次 `spec`、`enabled`、`concurrent`、`distributed`、`timeout_ns`、`display_name`、`description` 和 `task_group`。同步间隔内各实例显示的配置可能不同。
 
 分布式任务使用数据库时间和 30 秒租约，每 10 秒续租一次。续租失败会请求取消任务。释放时核对持有者，过期租约可以重新领取。定时触发按计划时间去重，`@every` 按固定时间边界对齐。启动立即执行在 30 秒内去重。手动触发只争抢租约，不占用下一次计划。开启分布式后即使设置 `concurrent = true` 也保持互斥。进程崩溃、失联或任务忽略取消，都可能造成漏执行或重叠，业务写入仍需幂等。
 
@@ -483,8 +485,8 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 启动时自动创建三张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
 
-- `<prefix>worker_task_logs`：执行日志，字段 `id, run_id, task, status, trigger_type, start_at, end_at, duration_ms, heartbeat_at, retry_count, error, output, output_truncated, create_at`。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
-- `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, timeout_ns, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补列。`timeout_ns` 保存动态超时的纳秒值，NULL 沿用本地配置，0 表示显式取消超时。管理接口拒绝负值，直接写入数据库的负值会被忽略，调度器沿用本地默认超时。
+- `<prefix>worker_task_logs`：执行日志，字段 `id, run_id, instance_id, hostname, task, status, trigger_type, start_at, end_at, duration_ms, heartbeat_at, retry_count, error, output, output_truncated, create_at`。`instance_id` / `hostname` 标识执行实例与机器名。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
+- `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, distributed, timeout_ns, display_name, description, task_group, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补列。`timeout_ns` 保存动态超时的纳秒值，NULL 沿用本地配置，0 表示显式取消超时。管理接口拒绝负值，直接写入数据库的负值会被忽略，调度器沿用本地默认超时。`distributed` 为 NULL 时沿用本地配置，修改后会同步到所有实例；开启时要求已配置 `store` 且 `storeFailurePolicy` 不能为 `memory`。`display_name`、`description`、`task_group` 为 NULL 时沿用代码/TOML 默认值。
 - `<prefix>worker_task_leases` 保存分布式任务的持有者、到期时间、最近领取的定时周期和启动触发时间。
 
 ### 运行记录与异常中断
@@ -495,9 +497,9 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 日志表自动创建 `(status, heartbeat_at)` 联合索引。心跳使用数据库时间，每 10 秒刷新一次。启动时和之后每 30 秒检查一次，超过 60 秒未刷新且仍为 `running` 的记录会标为 `interrupted`，以最后心跳估算结束时间。多实例仅由成功更新该记录的实例告警。中断记录不会自动补跑。长时间数据库失联也可能导致误判，迟到的完成事件不会覆盖中断结果。
 
-调度器启动时从表中读取 `spec`、`enabled`、`concurrent` 和 `timeout_ns`，已有设置优先于代码和 TOML 默认值。含有分布式任务的调度器保留未注册任务状态，便于滚动升级。其他调度器启动同步时会删除当前代码已不再注册的任务状态，执行日志继续保留。共用一个数据源的应用如果注册了不同的任务，应配置不同的 `tablePrefix`。
+调度器启动时从表中读取 `spec`、`enabled`、`concurrent`、`distributed`、`timeout_ns`、`display_name`、`description` 和 `task_group`，已有设置优先于代码和 TOML 默认值。只要本地或数据库状态存在分布式任务，调度器就保留未注册任务状态，便于滚动升级。其他调度器启动同步时会删除当前代码已不再注册的任务状态，执行日志继续保留。共用一个数据源的应用如果注册了不同的任务，应配置不同的 `tablePrefix`。
 
-直接修改上述四个字段会在下一次轮询时生效。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。
+直接修改上述字段会在下一次轮询时生效。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。切换 `distributed` 会重新挂载定时计划，使 `@every` 任务即时切换对齐边界。
 
 ### governor 管理端点
 
@@ -507,8 +509,8 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 # 任务列表（全部命令，含类型、启用状态、spec、来源、上次执行结果）
 curl 'http://127.0.0.1:9093/worker/tasks'
 
-# 执行日志（分页 + 按任务/状态/时间筛选，start/end 为 Unix 秒）
-curl 'http://127.0.0.1:9093/worker/logs?task=aiPrintPoll&status=failed&page=1&pageSize=20'
+# 执行日志（分页 + 按实例/任务/状态/时间筛选，start/end 为 Unix 秒）
+curl 'http://127.0.0.1:9093/worker/logs?instance_id=worker-1&task=aiPrintPoll&status=failed&page=1&pageSize=20'
 
 # 开启/关闭常驻任务（立即生效并持久化）
 curl -X POST 'http://127.0.0.1:9093/worker/tasks/enable' \
@@ -522,6 +524,12 @@ curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' \
 
 # 修改超时，传 "0" 可取消超时。只影响后续新执行。
 curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' -H 'Content-Type: application/json' -d '{"task":"aiPrintPoll","timeout":"90s"}'
+
+# 动态开启或关闭单个任务的分布式租约（需配置 store 且 storeFailurePolicy != "memory"）
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' -H 'Content-Type: application/json' -d '{"task":"aiPrintPoll","distributed":true}'
+
+# 修改任务展示名、描述和分组（编辑接口返回更新后的完整任务详情）
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' -H 'Content-Type: application/json' -d '{"task":"aiPrintPoll","display_name":"打印轮询","description":"拉取待处理任务","group":"打印"}'
 
 # 恢复调度默认值，清除动态超时覆盖
 curl -X POST 'http://127.0.0.1:9093/worker/tasks/reset' -H 'Content-Type: application/json' -d '{"task":"aiPrintPoll"}'
@@ -548,7 +556,7 @@ SSE 从已采集的内容开始，事件依次包含 `start`、增量 `output`�
 
 HTTP 日志列表和任务列表中的已落库结果默认省略正文内容。旧客户端可加 `?includeOutput=true`，也可按需读取详情。Go 接口 `Logs` 默认仍返回正文，设置 `LogQuery.Summary = true` 可跳过读取正文。
 
-任务列表用 `resident` 标记常驻任务，`oneshot` 标记一次性命令。`source` 的值为 `code`、`toml` 或 `code+toml`，表示默认配置来源。只有常驻任务支持修改调度设置。更新请求至少包含 `spec`、`enabled`、`concurrent`、`timeout` 中的一个字段。省略的字段沿用当前值。任务列表还返回 `display_name`、`description`、`group` 和重试策略，`runs[].retry_count` 显示本次已经重试的次数。
+任务列表用 `resident` 标记常驻任务，`oneshot` 标记一次性命令。`source` 的值为 `code`、`toml` 或 `code+toml`，表示默认配置来源。只有常驻任务支持修改调度设置。更新请求至少包含 `spec`、`enabled`、`concurrent`、`timeout`、`distributed`、`display_name`、`description`、`group` 中的一个字段；省略的字段沿用当前值。编辑接口（`update`/`enable`/`reset`）返回更新后的完整任务对象（同时保留 `task` 字段兼容旧调用方）。任务列表和 `runs[]` 会返回当前实例的 `instance_id`、`hostname`，任务列表还返回重试策略与 `runs[].retry_count`。
 
 ### 统计口径
 

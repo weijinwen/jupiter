@@ -42,6 +42,14 @@ func (s *Scheduler) prepareStore(tasks map[string]TaskConfig, commands map[strin
 			err = store.syncTasks(ctx, merged, commands)
 			cancel()
 			if err == nil {
+				for _, task := range merged {
+					if task.Distributed && policy == "memory" {
+						s.mu.Lock()
+						s.store = nil
+						s.mu.Unlock()
+						return errors.New("distributed tasks require store and cannot fall back to memory")
+					}
+				}
 				maps.Copy(tasks, merged)
 				return nil
 			}
@@ -100,6 +108,7 @@ func (s *Scheduler) reload(ctx context.Context, store *taskStore) error {
 	defer s.controlMu.Unlock()
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
+	defaults := s.mergeTasks()
 	var states []TaskState
 	err := store.db.WithContext(ctx).Table(store.stateTable).Find(&states).Error
 	s.mu.Lock()
@@ -118,11 +127,23 @@ func (s *Scheduler) reload(ctx context.Context, store *taskStore) error {
 		if !ok {
 			continue
 		}
-		// 清除超时覆盖后应回到本实例默认值，不能沿用旧的动态超时。
-		current.Timeout = s.config.Tasks[name].Timeout
+		// 清除动态覆盖后应回到本实例默认值，不能沿用旧的动态值。
+		if def, hasDef := defaults[name]; hasDef {
+			current.Timeout = def.Timeout
+			current.DisplayName = def.DisplayName
+			current.Description = def.Description
+			current.Group = def.Group
+		} else {
+			current.Timeout = s.config.Tasks[name].Timeout
+		}
 		next := state.apply(current)
+		if next.Distributed && s.config.StoreFailurePolicy == "memory" {
+			s.logger.Error("distributed task cannot run with memory storeFailurePolicy", zap.String("task", name))
+			s.detachTaskLocked(name)
+			continue
+		}
 		s.settings[name] = next
-		if !next.enabled() || next.Spec != current.Spec {
+		if !next.enabled() || next.Spec != current.Spec || next.Distributed != current.Distributed {
 			s.detachTaskLocked(name)
 		}
 		if next.enabled() && s.entries[name] == nil {

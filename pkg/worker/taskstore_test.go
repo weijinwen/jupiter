@@ -157,10 +157,12 @@ func TestTaskStoreMigrateUpgradesLegacyTable(t *testing.T) {
 
 	store, err := newTaskStore(dsnName, "")
 	require.NoError(t, err)
-	for _, column := range []string{"output", "run_id", "output_truncated", "heartbeat_at", "retry_count"} {
+	for _, column := range []string{"output", "run_id", "instance_id", "hostname", "output_truncated", "heartbeat_at", "retry_count"} {
 		require.True(t, db.Migrator().HasColumn(store.logTable, column), column)
 	}
-	require.True(t, db.Migrator().HasColumn(store.stateTable, "timeout_ns"))
+	for _, column := range []string{"timeout_ns", "distributed", "display_name", "description", "task_group"} {
+		require.True(t, db.Migrator().HasColumn(store.stateTable, column), column)
+	}
 	require.True(t, db.Migrator().HasIndex(store.logTable, store.logTable+"_heartbeat_idx"))
 	require.NoError(t, store.migrate())
 
@@ -210,6 +212,7 @@ func TestSchedulerSyncsNewAndLegacyTaskRows(t *testing.T) {
 		require.NotNil(t, state.Spec)
 		assert.Equal(t, farSpec, *state.Spec)
 		require.NotNil(t, state.Concurrent)
+		require.NotNil(t, state.Distributed)
 	}
 	assert.Equal(t, "fromTOML", states[0].Task)
 	assert.Zero(t, states[0].Enabled)

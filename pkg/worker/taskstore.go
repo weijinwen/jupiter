@@ -61,6 +61,8 @@ type TaskLog struct {
 	HeartbeatAt     int64  `json:"heartbeat_at" gorm:"column:heartbeat_at"`
 	RetryCount      int    `json:"retry_count" gorm:"column:retry_count"`
 	RunID           string `json:"run_id" gorm:"column:run_id"`
+	InstanceID      string `json:"instance_id" gorm:"column:instance_id"`
+	HostName        string `json:"hostname" gorm:"column:hostname"`
 	OutputTruncated bool   `json:"output_truncated" gorm:"column:output_truncated"`
 	ID              uint64 `json:"id" gorm:"column:id;primaryKey;autoIncrement"`
 	Task            string `json:"task" gorm:"column:task"`
@@ -76,17 +78,27 @@ type TaskLog struct {
 
 // TaskState 常驻任务的持久化调度设置。
 type TaskState struct {
-	TimeoutNS  *int64  `gorm:"column:timeout_ns"`
-	ID         uint64  `gorm:"column:id;primaryKey;autoIncrement"`
-	Task       string  `gorm:"column:task"`
-	Enabled    int8    `gorm:"column:enabled"`
-	Spec       *string `gorm:"column:spec"`
-	Concurrent *bool   `gorm:"column:concurrent"`
-	UpdateAt   int64   `gorm:"column:update_at"`
+	TimeoutNS   *int64  `gorm:"column:timeout_ns"`
+	DisplayName *string `gorm:"column:display_name"`
+	Description *string `gorm:"column:description"`
+	Group       *string `gorm:"column:task_group"`
+	ID          uint64  `gorm:"column:id;primaryKey;autoIncrement"`
+	Task        string  `gorm:"column:task"`
+	Enabled     int8    `gorm:"column:enabled"`
+	Spec        *string `gorm:"column:spec"`
+	Concurrent  *bool   `gorm:"column:concurrent"`
+	Distributed *bool   `gorm:"column:distributed"`
+	UpdateAt    int64   `gorm:"column:update_at"`
 }
 
 func newTaskState(name string, config TaskConfig) TaskState {
-	state := TaskState{Task: name, Spec: &config.Spec, Concurrent: &config.Concurrent, UpdateAt: time.Now().Unix()}
+	state := TaskState{
+		Task:        name,
+		Spec:        &config.Spec,
+		Concurrent:  &config.Concurrent,
+		Distributed: &config.Distributed,
+		UpdateAt:    time.Now().Unix(),
+	}
 	if config.enabled() {
 		state.Enabled = 1
 	}
@@ -106,12 +118,26 @@ func (state TaskState) apply(config TaskConfig) TaskConfig {
 	if state.Concurrent != nil {
 		config.Concurrent = *state.Concurrent
 	}
+	if state.Distributed != nil {
+		config.Distributed = *state.Distributed
+	}
+	if state.DisplayName != nil {
+		config.DisplayName = *state.DisplayName
+	}
+	if state.Description != nil {
+		config.Description = *state.Description
+	}
+	if state.Group != nil {
+		config.Group = *state.Group
+	}
 	return config
 }
 
 // LogQuery 任务执行日志查询条件
 type LogQuery struct {
 	Summary bool // 列表省略输出正文
+	// InstanceID 按执行实例标识过滤
+	InstanceID string
 	// Task 按任务名过滤
 	Task string
 	// Status 按执行状态过滤
@@ -209,6 +235,8 @@ func (t *taskStore) migrate() error {
 		stmts = []string{
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
   `+"`id`"+` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '主键ID',
+  `+"`instance_id`"+` varchar(128) NOT NULL DEFAULT '' COMMENT '执行实例标识',
+  `+"`hostname`"+` varchar(128) NOT NULL DEFAULT '' COMMENT '执行机器名',
   `+"`task`"+` varchar(128) NOT NULL DEFAULT '' COMMENT '任务名',
   `+"`status`"+` varchar(16) NOT NULL DEFAULT '' COMMENT '执行状态',
   `+"`trigger_type`"+` varchar(16) NOT NULL DEFAULT '' COMMENT '触发来源: cron/immediately/manual',
@@ -228,6 +256,10 @@ func (t *taskStore) migrate() error {
   `+"`enabled`"+` tinyint NOT NULL DEFAULT 0 COMMENT '是否启用: 0=关闭,1=开启',
   `+"`spec`"+` text COMMENT 'Cron 表达式或 @every 间隔',
   `+"`concurrent`"+` boolean COMMENT '是否允许同一任务并行执行',
+  `+"`distributed`"+` boolean COMMENT '是否启用分布式租约去重',
+  `+"`display_name`"+` varchar(128) COMMENT '任务展示名',
+  `+"`description`"+` text COMMENT '任务描述',
+  `+"`task_group`"+` varchar(128) COMMENT '任务分组',
   `+"`update_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '更新时间',
   PRIMARY KEY (`+"`id`"+`),
   UNIQUE KEY `+"`uk_task`"+` (`+"`task`"+`)
@@ -238,6 +270,8 @@ func (t *taskStore) migrate() error {
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
   "id" BIGSERIAL PRIMARY KEY,
   "task" VARCHAR(128) NOT NULL DEFAULT '',
+  "instance_id" VARCHAR(128) NOT NULL DEFAULT '',
+  "hostname" VARCHAR(128) NOT NULL DEFAULT '',
   "status" VARCHAR(16) NOT NULL DEFAULT '',
   "trigger_type" VARCHAR(16) NOT NULL DEFAULT '',
   "start_at" BIGINT NOT NULL DEFAULT 0,
@@ -257,6 +291,10 @@ func (t *taskStore) migrate() error {
   "enabled" SMALLINT NOT NULL DEFAULT 0,
   "spec" TEXT,
   "concurrent" BOOLEAN,
+  "distributed" BOOLEAN,
+  "display_name" VARCHAR(128),
+  "description" TEXT,
+  "task_group" VARCHAR(128),
   "update_at" BIGINT NOT NULL DEFAULT 0,
   UNIQUE ("task")
 )`, stateTable),
@@ -266,6 +304,8 @@ func (t *taskStore) migrate() error {
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
   "id" INTEGER PRIMARY KEY AUTOINCREMENT,
   "task" VARCHAR(128) NOT NULL DEFAULT '',
+  "instance_id" VARCHAR(128) NOT NULL DEFAULT '',
+  "hostname" VARCHAR(128) NOT NULL DEFAULT '',
   "status" VARCHAR(16) NOT NULL DEFAULT '',
   "trigger_type" VARCHAR(16) NOT NULL DEFAULT '',
   "start_at" BIGINT NOT NULL DEFAULT 0,
@@ -285,6 +325,10 @@ func (t *taskStore) migrate() error {
   "enabled" INTEGER NOT NULL DEFAULT 0,
   "spec" TEXT,
   "concurrent" BOOLEAN,
+  "distributed" BOOLEAN,
+  "display_name" VARCHAR(128),
+  "description" TEXT,
+  "task_group" VARCHAR(128),
   "update_at" BIGINT NOT NULL DEFAULT 0,
   UNIQUE ("task")
 )`, stateTable),
@@ -309,12 +353,18 @@ func (t *taskStore) migrate() error {
 	for _, column := range []struct{ table, name, definition string }{
 		{t.logTable, "output", outputType},
 		{t.logTable, "run_id", "VARCHAR(64)"},
+		{t.logTable, "instance_id", "VARCHAR(128) NOT NULL DEFAULT ''"},
+		{t.logTable, "hostname", "VARCHAR(128) NOT NULL DEFAULT ''"},
 		{t.logTable, "output_truncated", "BOOLEAN"},
 		{t.logTable, "heartbeat_at", "BIGINT NOT NULL DEFAULT 0"},
 		{t.logTable, "retry_count", "INTEGER NOT NULL DEFAULT 0"},
 		{t.stateTable, "timeout_ns", "BIGINT"},
 		{t.stateTable, "spec", "TEXT"},
 		{t.stateTable, "concurrent", "BOOLEAN"},
+		{t.stateTable, "distributed", "BOOLEAN"},
+		{t.stateTable, "display_name", "VARCHAR(128)"},
+		{t.stateTable, "description", "TEXT"},
+		{t.stateTable, "task_group", "VARCHAR(128)"},
 	} {
 		if err := t.ensureColumn(column.table, column.name, column.definition); err != nil {
 			return err
@@ -359,6 +409,9 @@ func (t *taskStore) AppendLog(ctx context.Context, log *TaskLog) error {
 func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64, error) {
 	q = q.normalize()
 	query := t.db.WithContext(ctx).Table(t.logTable)
+	if q.InstanceID != "" {
+		query = query.Where("instance_id = ?", q.InstanceID)
+	}
 	if q.Task != "" {
 		query = query.Where("task = ?", q.Task)
 	}
@@ -381,7 +434,7 @@ func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64
 	}
 
 	if q.Summary {
-		query = query.Select("id, run_id, task, status, trigger_type, start_at, end_at, heartbeat_at, retry_count, duration_ms, " + t.quote("error") + ", output_truncated, create_at")
+		query = query.Select("id, run_id, instance_id, hostname, task, status, trigger_type, start_at, end_at, heartbeat_at, retry_count, duration_ms, " + t.quote("error") + ", output_truncated, create_at")
 	}
 	logs := make([]TaskLog, 0, q.PageSize)
 	err := query.Order("id DESC").
@@ -416,10 +469,13 @@ func (t *taskStore) syncTasks(ctx context.Context, tasks map[string]TaskConfig, 
 		}
 		var removedIDs []uint64
 		for _, state := range states {
+			if state.Distributed != nil && *state.Distributed {
+				shared = true
+			}
 			config, scheduled := tasks[state.Task]
 			if !scheduled {
 				// 滚动发布期间其他实例可能仍使用本机未注册的任务。
-				if _, registered := commands[state.Task]; !shared && !registered {
+				if _, registered := commands[state.Task]; !registered {
 					removedIDs = append(removedIDs, state.ID)
 				}
 				continue
@@ -434,7 +490,17 @@ func (t *taskStore) syncTasks(ctx context.Context, tasks map[string]TaskConfig, 
 					return err
 				}
 			}
-			tasks[state.Task] = state.apply(config)
+			if state.Distributed == nil {
+				if err := t.fillTaskField(tx, state.Task, "distributed", config.Distributed); err != nil {
+					return err
+				}
+			}
+			applied := state.apply(config)
+			shared = shared || applied.Distributed
+			tasks[state.Task] = applied
+		}
+		if shared {
+			removedIDs = nil
 		}
 		for ids := range slices.Chunk(removedIDs, 100) {
 			if err := tx.Table(t.stateTable).Where("id IN ?", ids).Delete(&TaskState{}).Error; err != nil {
@@ -468,12 +534,36 @@ func (t *taskStore) saveTask(ctx context.Context, name string, config TaskConfig
 	if update == nil || update.Concurrent != nil {
 		columns = append(columns, "concurrent")
 	}
+	if update == nil || update.Distributed != nil {
+		columns = append(columns, "distributed")
+	}
 	state := newTaskState(name, config)
 	if update == nil || update.Timeout != nil {
 		columns = append(columns, "timeout_ns")
 		if update != nil {
 			ns := int64(config.Timeout)
 			state.TimeoutNS = &ns
+		}
+	}
+	if update == nil || update.DisplayName != nil {
+		columns = append(columns, "display_name")
+		if update != nil {
+			v := config.DisplayName
+			state.DisplayName = &v
+		}
+	}
+	if update == nil || update.Description != nil {
+		columns = append(columns, "description")
+		if update != nil {
+			v := config.Description
+			state.Description = &v
+		}
+	}
+	if update == nil || update.Group != nil {
+		columns = append(columns, "task_group")
+		if update != nil {
+			v := config.Group
+			state.Group = &v
 		}
 	}
 	return t.db.WithContext(ctx).Table(t.stateTable).Clauses(clause.OnConflict{
