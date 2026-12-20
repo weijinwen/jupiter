@@ -75,6 +75,7 @@ type Builder struct {
 	filterGroups map[string][]FilterCondition // 分组过滤条件
 	validators   map[string]func(any) error   // 自定义验证器
 	transformers map[string]func(any) any     // 自定义转换器
+	errs         []error
 }
 
 // NewBuilder 创建新的 Builder 实例
@@ -90,27 +91,54 @@ func NewBuilder() *Builder {
 	}
 }
 
+// SetIndexUID 设置目标索引 UID（用于 MultiSearch）。
+func (b *Builder) SetIndexUID(uid string) *Builder {
+	b.params.IndexUID = uid
+	return b
+}
+
+// SetOffset 设置 offset 分页偏移量，并清空 page/hitsPerPage。
+func (b *Builder) SetOffset(offset int64) *Builder {
+	b.params.Offset = offset
+	b.params.Page = 0
+	b.params.HitsPerPage = nil
+	return b
+}
+
+// SetLimit 设置 limit 分页数量，并清空 page/hitsPerPage。
+func (b *Builder) SetLimit(limit int64) *Builder {
+	b.params.Limit = limit
+	b.params.Page = 0
+	b.params.HitsPerPage = nil
+	return b
+}
+
 // SetQuery 设置搜索查询字符串
 func (b *Builder) SetQuery(query string) *Builder {
 	b.params.Query = query
 	return b
 }
 
-// SetPage 设置页码
+// SetPage 设置页码，并清空 offset/limit。
 func (b *Builder) SetPage(page int64) *Builder {
 	b.params.Page = int64(page)
+	b.params.Offset = 0
+	b.params.Limit = 0
 	return b
 }
 
-// SetHitsPerPage 设置每页结果数量
+// SetHitsPerPage 设置每页结果数量，并清空 offset/limit。
 func (b *Builder) SetHitsPerPage(hitsPerPage int64) *Builder {
 	b.params.HitsPerPage = meilisearch.Int64Ptr(hitsPerPage)
+	b.params.Offset = 0
+	b.params.Limit = 0
 	return b
 }
 
 func (b *Builder) AddFilter(field string, operator string, value any) *Builder {
 	if !isValidOperator(operator) {
 		xlog.Jupiter().Warn("invalid operator", xlog.String("operator", operator), xlog.String("field", field))
+		b.errs = append(b.errs, fmt.Errorf("%w: invalid operator %q on field %q", ErrInvalidFilter, operator, field))
 		return b
 	}
 
@@ -125,10 +153,21 @@ func (b *Builder) AddFilter(field string, operator string, value any) *Builder {
 }
 
 func (b *Builder) AddFilterCondition(condition FilterCondition) *Builder {
+	if len(condition.Filters) == 0 {
+		return b
+	}
 	var filterStrs []string
 
 	for _, filter := range condition.Filters {
+		if !isValidOperator(filter.Operator) {
+			xlog.Jupiter().Warn("invalid operator", xlog.String("operator", filter.Operator), xlog.String("field", filter.Field))
+			b.errs = append(b.errs, fmt.Errorf("%w: invalid operator %q on field %q", ErrInvalidFilter, filter.Operator, filter.Field))
+			continue
+		}
 		filterStrs = append(filterStrs, formatFilter(filter))
+	}
+	if len(filterStrs) == 0 {
+		return b
 	}
 
 	var combinedFilter string
@@ -167,37 +206,51 @@ func (b *Builder) ApplyFilterGroup(groupName string) *Builder {
 }
 
 func (b *Builder) AddGeoFilter(geoFilter GeoFilter) *Builder {
-	if geoFilter.Unit == "" {
-		geoFilter.Unit = "m"
+	radius := geoFilter.Radius
+	switch strings.ToLower(strings.TrimSpace(geoFilter.Unit)) {
+	case "", "m":
+	case "km":
+		radius *= 1000
+	case "mi":
+		radius *= 1609.344
+	case "ft":
+		radius *= 0.3048
+	default:
+		b.errs = append(b.errs, fmt.Errorf("%w: unsupported geo unit %q", ErrInvalidFilter, geoFilter.Unit))
+		return b
 	}
 
 	filterStr := fmt.Sprintf("_geoRadius(%f, %f, %f)",
-		geoFilter.Point.Lat, geoFilter.Point.Lng, geoFilter.Radius)
+		geoFilter.Point.Lat, geoFilter.Point.Lng, radius)
 
 	b.appendFilter(filterStr)
 	return b
 }
 
-// AddDateRangeFilter 添加日期范围过滤
+// AddDateRangeFilter 添加日期范围过滤（零值端点会被跳过）。
 func (b *Builder) AddDateRangeFilter(dateFilter DateRangeFilter) *Builder {
-	startFilter := Filter{
-		Field:    dateFilter.Field,
-		Operator: ">=",
-		Value:    dateFilter.Start.Format(time.RFC3339),
+	var filters []Filter
+	if !dateFilter.Start.IsZero() {
+		filters = append(filters, Filter{
+			Field:    dateFilter.Field,
+			Operator: ">=",
+			Value:    dateFilter.Start.Format(time.RFC3339),
+		})
 	}
-
-	endFilter := Filter{
-		Field:    dateFilter.Field,
-		Operator: "<=",
-		Value:    dateFilter.End.Format(time.RFC3339),
+	if !dateFilter.End.IsZero() {
+		filters = append(filters, Filter{
+			Field:    dateFilter.Field,
+			Operator: "<=",
+			Value:    dateFilter.End.Format(time.RFC3339),
+		})
 	}
-
-	condition := FilterCondition{
-		Filters:  []Filter{startFilter, endFilter},
+	if len(filters) == 0 {
+		return b
+	}
+	return b.AddFilterCondition(FilterCondition{
+		Filters:  filters,
 		Operator: "AND",
-	}
-
-	return b.AddFilterCondition(condition)
+	})
 }
 
 // AddArrayFilter 添加数组过滤
@@ -210,14 +263,30 @@ func (b *Builder) AddArrayFilter(arrayFilter ArrayFilter) *Builder {
 }
 
 func (b *Builder) AddFilterStruct(filterStruct any) *Builder {
-	filters, err := structToFilters(filterStruct, b)
+	filters, err := structToTaggedFilters(filterStruct, b)
 	if err != nil {
 		xlog.Jupiter().Warn("struct to filters failed", xlog.FieldErr(err))
+		b.errs = append(b.errs, err)
 		return b
 	}
 
-	for _, filter := range filters {
-		b.AddFilter(filter.Field, filter.Operator, filter.Value)
+	var groupOrder []string
+	grouped := make(map[string][]Filter)
+	for _, tf := range filters {
+		if tf.group != "" {
+			if _, ok := grouped[tf.group]; !ok {
+				groupOrder = append(groupOrder, tf.group)
+			}
+			grouped[tf.group] = append(grouped[tf.group], tf.Filter)
+			continue
+		}
+		b.AddFilter(tf.Field, tf.Operator, tf.Value)
+	}
+	for _, group := range groupOrder {
+		b.AddFilterGroup(group, FilterCondition{
+			Filters:  grouped[group],
+			Operator: "AND",
+		})
 	}
 	return b
 }
@@ -226,6 +295,7 @@ func (b *Builder) AddFilterStructWithGroup(groupName string, filterStruct any) *
 	filters, err := structToFilters(filterStruct, b)
 	if err != nil {
 		xlog.Jupiter().Warn("struct to filters failed", xlog.FieldErr(err))
+		b.errs = append(b.errs, err)
 		return b
 	}
 
@@ -340,16 +410,136 @@ func (b *Builder) ShowRankingScoreDetails() *Builder {
 	return b
 }
 
+// SetDistinct 设置结果去重属性。
+func (b *Builder) SetDistinct(attr string) *Builder {
+	b.params.Distinct = attr
+	return b
+}
+
+// SetAttributesToCrop 设置需要裁剪的字段。
+func (b *Builder) SetAttributesToCrop(fields ...string) *Builder {
+	b.params.AttributesToCrop = append(b.params.AttributesToCrop, fields...)
+	return b
+}
+
+// SetCropLength 设置裁剪长度（按词计）。
+func (b *Builder) SetCropLength(length int64) *Builder {
+	b.params.CropLength = length
+	return b
+}
+
+// SetCropMarker 设置裁剪标记。
+func (b *Builder) SetCropMarker(marker string) *Builder {
+	b.params.CropMarker = marker
+	return b
+}
+
+// SetMatchingStrategy 设置匹配策略（last / all / frequency）。
+func (b *Builder) SetMatchingStrategy(strategy meilisearch.MatchingStrategy) *Builder {
+	b.params.MatchingStrategy = strategy
+	return b
+}
+
+// SetLocales 设置查询语言区域。
+func (b *Builder) SetLocales(locales ...string) *Builder {
+	b.params.Locales = append(b.params.Locales, locales...)
+	return b
+}
+
+// ShowPerformanceDetails 返回详细耗时统计。
+func (b *Builder) ShowPerformanceDetails() *Builder {
+	b.params.ShowPerformanceDetails = true
+	return b
+}
+
+// IncludeMetadata 指示响应包含 metadata（发送 Meili-Include-Metadata 头）。
+func (b *Builder) IncludeMetadata() *Builder {
+	b.params.IncludeMetadata = true
+	return b
+}
+
+// SetHybrid 设置混合/语义搜索参数。
+func (b *Builder) SetHybrid(embedder string, semanticRatio *float64) *Builder {
+	b.params.Hybrid = &meilisearch.SearchRequestHybrid{
+		Embedder:      embedder,
+		SemanticRatio: semanticRatio,
+	}
+	return b
+}
+
+// SetVector 设置自定义查询向量。
+func (b *Builder) SetVector(vector []float32) *Builder {
+	b.params.Vector = vector
+	return b
+}
+
+// RetrieveVectors 在响应中返回文档向量。
+func (b *Builder) RetrieveVectors() *Builder {
+	b.params.RetrieveVectors = true
+	return b
+}
+
+// SetPersonalize 设置个性化搜索用户画像上下文。
+func (b *Builder) SetPersonalize(userContext string) *Builder {
+	b.params.Personalize = &meilisearch.SearchRequestPersonalize{
+		UserContext: userContext,
+	}
+	return b
+}
+
+// AddRangeFilter 添加 TO 范围过滤条件（如 price 10 TO 100）。
+func (b *Builder) AddRangeFilter(field string, minVal, maxVal any) *Builder {
+	filterStr := fmt.Sprintf("%s %s TO %s", field, formatFilterValue(minVal), formatFilterValue(maxVal))
+	b.appendFilter(filterStr)
+	return b
+}
+
+// AddGeoBoundingBoxFilter 添加矩形地理围栏过滤条件。
+func (b *Builder) AddGeoBoundingBoxFilter(topRight, bottomLeft GeoPoint) *Builder {
+	filterStr := fmt.Sprintf("_geoBoundingBox([%f, %f], [%f, %f])",
+		topRight.Lat, topRight.Lng, bottomLeft.Lat, bottomLeft.Lng)
+	b.appendFilter(filterStr)
+	return b
+}
+
+// AddUnixTimeRangeFilter 使用 Unix 秒时间戳添加日期范围过滤条件（零值端点会被跳过）。
+func (b *Builder) AddUnixTimeRangeFilter(field string, start, end time.Time) *Builder {
+	var filters []Filter
+	if !start.IsZero() {
+		filters = append(filters, Filter{Field: field, Operator: ">=", Value: start.Unix()})
+	}
+	if !end.IsZero() {
+		filters = append(filters, Filter{Field: field, Operator: "<=", Value: end.Unix()})
+	}
+	if len(filters) == 0 {
+		return b
+	}
+	return b.AddFilterCondition(FilterCondition{
+		Filters:  filters,
+		Operator: "AND",
+	})
+}
+
+// Err 返回构建过程中收集到的所有错误。
+func (b *Builder) Err() error {
+	return errors.Join(b.errs...)
+}
+
 // Build 构建最终的搜索参数
 func (b *Builder) Build() meilisearch.SearchRequest {
-	// 移除对私有方法 validate() 的调用
 	return b.params
+}
+
+// BuildE 构建最终的搜索参数并返回构建过程中收集的错误。
+func (b *Builder) BuildE() (meilisearch.SearchRequest, error) {
+	return b.params, b.Err()
 }
 
 // FacetSearchBuilder 用于构建 MeiliSearch 分面搜索请求
 // 分面搜索用于在某个 facet 字段的值集合中做 autocomplete。
 type FacetSearchBuilder struct {
 	params meilisearch.FacetSearchRequest
+	errs   []error
 }
 
 // NewFacetSearchBuilder 创建新的 FacetSearchBuilder 实例
@@ -385,6 +575,7 @@ func (b *FacetSearchBuilder) SetFilter(filter any) *FacetSearchBuilder {
 func (b *FacetSearchBuilder) AddFilter(field string, operator string, value any) *FacetSearchBuilder {
 	if !isValidOperator(operator) {
 		xlog.Jupiter().Warn("invalid operator", xlog.String("operator", operator), xlog.String("field", field))
+		b.errs = append(b.errs, fmt.Errorf("%w: invalid operator %q on field %q", ErrInvalidFilter, operator, field))
 		return b
 	}
 
@@ -400,10 +591,21 @@ func (b *FacetSearchBuilder) AddFilter(field string, operator string, value any)
 
 // AddFilterCondition 添加组合过滤条件
 func (b *FacetSearchBuilder) AddFilterCondition(condition FilterCondition) *FacetSearchBuilder {
+	if len(condition.Filters) == 0 {
+		return b
+	}
 	var filterStrs []string
 
 	for _, filter := range condition.Filters {
+		if !isValidOperator(filter.Operator) {
+			xlog.Jupiter().Warn("invalid operator", xlog.String("operator", filter.Operator), xlog.String("field", filter.Field))
+			b.errs = append(b.errs, fmt.Errorf("%w: invalid operator %q on field %q", ErrInvalidFilter, filter.Operator, filter.Field))
+			continue
+		}
 		filterStrs = append(filterStrs, formatFilter(filter))
+	}
+	if len(filterStrs) == 0 {
+		return b
 	}
 
 	var combinedFilter string
@@ -435,9 +637,19 @@ func (b *FacetSearchBuilder) EnableExhaustiveFacetCount() *FacetSearchBuilder {
 	return b
 }
 
+// Err 返回构建过程中收集到的所有错误。
+func (b *FacetSearchBuilder) Err() error {
+	return errors.Join(b.errs...)
+}
+
 // Build 构建最终的分面搜索参数
 func (b *FacetSearchBuilder) Build() meilisearch.FacetSearchRequest {
 	return b.params
+}
+
+// BuildE 构建最终的分面搜索参数并返回构建过程中收集的错误。
+func (b *FacetSearchBuilder) BuildE() (meilisearch.FacetSearchRequest, error) {
+	return b.params, b.Err()
 }
 
 func (b *FacetSearchBuilder) appendFilter(filterStr string) {
@@ -457,6 +669,7 @@ var validOperators = map[string]bool{
 	"=": true, "!=": true, ">": true, "<": true,
 	">=": true, "<=": true, "IN": true, "NOT IN": true,
 	"EXISTS": true, "NOT EXISTS": true, "CONTAINS": true, "NOT CONTAINS": true,
+	"IS NULL": true, "IS NOT NULL": true, "IS EMPTY": true, "IS NOT EMPTY": true,
 }
 
 func isValidOperator(operator string) bool {
@@ -476,25 +689,56 @@ func (b *Builder) appendFilter(filterStr string) {
 	}
 }
 
+func formatFilterValue(v any) string {
+	if v == nil {
+		return strconv.Quote("")
+	}
+	rv := reflect.ValueOf(v)
+	for rv.Kind() == reflect.Ptr {
+		if rv.IsNil() {
+			return strconv.Quote("")
+		}
+		rv = rv.Elem()
+	}
+	if _, isStringer := rv.Interface().(fmt.Stringer); !isStringer {
+		switch rv.Kind() {
+		case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+			return strconv.FormatInt(rv.Int(), 10)
+		case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr:
+			return strconv.FormatUint(rv.Uint(), 10)
+		case reflect.Float32:
+			return strconv.FormatFloat(rv.Float(), 'f', -1, 32)
+		case reflect.Float64:
+			return strconv.FormatFloat(rv.Float(), 'f', -1, 64)
+		case reflect.Bool:
+			return strconv.FormatBool(rv.Bool())
+		}
+	}
+	return strconv.Quote(toString(rv.Interface()))
+}
+
 func formatFilter(f Filter) string {
 	switch f.Operator {
 	case "IN", "NOT IN":
 		values := toAnySlice(f.Value)
-		var quotedValues []string
+		var formatted []string
 		for _, v := range values {
-			quotedValues = append(quotedValues, strconv.Quote(toString(v)))
+			formatted = append(formatted, formatFilterValue(v))
 		}
-		return f.Field + " " + f.Operator + " [" + strings.Join(quotedValues, ", ") + "]"
+		return f.Field + " " + f.Operator + " [" + strings.Join(formatted, ", ") + "]"
 	case "CONTAINS", "NOT CONTAINS":
 		return f.Field + " " + f.Operator + " " + strconv.Quote(toString(f.Value))
-	case "EXISTS", "NOT EXISTS":
+	case "EXISTS", "NOT EXISTS", "IS NULL", "IS NOT NULL", "IS EMPTY", "IS NOT EMPTY":
 		return f.Field + " " + f.Operator
 	default:
-		return f.Field + " " + f.Operator + " " + strconv.Quote(toString(f.Value))
+		return f.Field + " " + f.Operator + " " + formatFilterValue(f.Value)
 	}
 }
 
 func toAnySlice(v any) []any {
+	if v == nil {
+		return nil
+	}
 	switch val := v.(type) {
 	case []any:
 		return val
@@ -523,16 +767,46 @@ func toAnySlice(v any) []any {
 		}
 		return result
 	default:
-		return nil
+		rv := reflect.ValueOf(v)
+		if rv.Kind() != reflect.Slice && rv.Kind() != reflect.Array {
+			return nil
+		}
+		result := make([]any, rv.Len())
+		for i := 0; i < rv.Len(); i++ {
+			result[i] = rv.Index(i).Interface()
+		}
+		return result
 	}
+}
+
+type taggedFilter struct {
+	Filter
+	group string
 }
 
 // structToFilters 将结构体转换为过滤条件
 func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
-	var filters []Filter
+	tagged, err := structToTaggedFilters(filterStruct, builder)
+	if err != nil {
+		return nil, err
+	}
+	filters := make([]Filter, len(tagged))
+	for i, tf := range tagged {
+		filters[i] = tf.Filter
+	}
+	return filters, nil
+}
+
+func structToTaggedFilters(filterStruct any, builder *Builder) ([]taggedFilter, error) {
+	if filterStruct == nil {
+		return nil, errors.New("input must be a struct")
+	}
 
 	val := reflect.ValueOf(filterStruct)
 	if val.Kind() == reflect.Ptr {
+		if val.IsNil() {
+			return nil, errors.New("input struct pointer is nil")
+		}
 		val = val.Elem()
 	}
 
@@ -542,8 +816,32 @@ func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
 
 	typ := val.Type()
 
+	// 先收集当前层所有非零导出字段，用于校验 deps=
+	present := make(map[string]bool)
 	for i := 0; i < val.NumField(); i++ {
 		field := typ.Field(i)
+		if !field.IsExported() {
+			continue
+		}
+		fv := val.Field(i)
+		if isZeroOrEmpty(fv) {
+			continue
+		}
+		present[field.Name] = true
+		if tag := field.Tag.Get("filter"); tag != "" && tag != "-" {
+			ft := parseFilterTag(tag)
+			if ft.Field != "" {
+				present[ft.Field] = true
+			}
+		}
+	}
+
+	var filters []taggedFilter
+	for i := 0; i < val.NumField(); i++ {
+		field := typ.Field(i)
+		if !field.IsExported() {
+			continue
+		}
 		tag := field.Tag.Get("filter")
 
 		if tag == "" || tag == "-" {
@@ -567,11 +865,18 @@ func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
 			if filterTag.IgnoreZero || !strings.Contains(tag, "ignorezero=false") {
 				continue
 			}
+		} else {
+			for _, dep := range filterTag.Dependencies {
+				dep = strings.TrimSpace(dep)
+				if dep != "" && !present[dep] {
+					return nil, fmt.Errorf("filter field %q depends on %q", filterTag.Field, dep)
+				}
+			}
 		}
 
-		// 处理嵌套结构体
-		if filterTag.Nested && fieldValue.Kind() == reflect.Struct {
-			nestedFilters, err := structToFilters(fieldValue.Interface(), builder)
+		// 处理嵌套结构体（支持值与非 nil 指针）
+		if filterTag.Nested && (fieldValue.Kind() == reflect.Struct || (fieldValue.Kind() == reflect.Ptr && !fieldValue.IsNil() && fieldValue.Elem().Kind() == reflect.Struct)) {
+			nestedFilters, err := structToTaggedFilters(fieldValue.Interface(), builder)
 			if err != nil {
 				return nil, fmt.Errorf("error processing nested struct field %s: %v", field.Name, err)
 			}
@@ -579,17 +884,35 @@ func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
 			continue
 		}
 
-		// 应用自定义转换器
+		valAny := fieldValue.Interface()
+
+		// 应用自定义转换器（优先 transform= 名称，回退字段名）
 		if builder != nil && builder.transformers != nil {
-			if transformer, exists := builder.transformers[filterTag.Field]; exists {
-				fieldValue = reflect.ValueOf(transformer(fieldValue.Interface()))
+			var transformer func(any) any
+			var exists bool
+			if filterTag.Transform != "" {
+				transformer, exists = builder.transformers[filterTag.Transform]
+			}
+			if !exists {
+				transformer, exists = builder.transformers[filterTag.Field]
+			}
+			if exists {
+				valAny = transformer(valAny)
 			}
 		}
 
-		// 应用自定义验证器
+		// 应用自定义验证器（优先 validate= 名称，回退字段名）
 		if builder != nil && builder.validators != nil {
-			if validator, exists := builder.validators[filterTag.Field]; exists {
-				if err := validator(fieldValue.Interface()); err != nil {
+			var validator func(any) error
+			var exists bool
+			if filterTag.Validate != "" {
+				validator, exists = builder.validators[filterTag.Validate]
+			}
+			if !exists {
+				validator, exists = builder.validators[filterTag.Field]
+			}
+			if exists {
+				if err := validator(valAny); err != nil {
 					return nil, fmt.Errorf("validation failed for field %s: %v", filterTag.Field, err)
 				}
 			}
@@ -597,19 +920,19 @@ func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
 
 		// 处理日期格式
 		if filterTag.DateFormat != "" {
-			if fieldValue.Type() == reflect.TypeOf(time.Time{}) {
-				dateValue := fieldValue.Interface().(time.Time)
-				fieldValue = reflect.ValueOf(dateValue.Format(filterTag.DateFormat))
+			if dateValue, ok := valAny.(time.Time); ok {
+				valAny = dateValue.Format(filterTag.DateFormat)
 			}
 		}
 
-		filter := Filter{
-			Field:    filterTag.Field,
-			Operator: filterTag.Operator,
-			Value:    fieldValue.Interface(),
-		}
-
-		filters = append(filters, filter)
+		filters = append(filters, taggedFilter{
+			Filter: Filter{
+				Field:    filterTag.Field,
+				Operator: filterTag.Operator,
+				Value:    valAny,
+			},
+			group: filterTag.Group,
+		})
 	}
 
 	return filters, nil
@@ -661,6 +984,9 @@ func parseFilterTag(tag string) FilterTag {
 
 // isZeroOrEmpty 检查值是否为零值或空值
 func isZeroOrEmpty(val reflect.Value) bool {
+	if !val.IsValid() {
+		return true
+	}
 	// 检查是否为零值
 	if reflect.DeepEqual(val.Interface(), reflect.Zero(val.Type()).Interface()) {
 		return true

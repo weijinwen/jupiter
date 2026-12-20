@@ -40,7 +40,7 @@ type ProductAttributes struct {
 	Material string `filter:"material"`
 }
 
-func ExampleUsage() {
+func Example_usage() {
 	builder := NewBuilder()
 
 	builder.RegisterValidator("age", func(value any) error {
@@ -138,7 +138,7 @@ func ExampleUsage() {
 	fmt.Printf("Generated search request: %+v\n", searchRequest)
 }
 
-func ExampleAdvancedFiltering() {
+func Example_advancedFiltering() {
 	builder := NewBuilder()
 
 	orCondition := FilterCondition{
@@ -166,7 +166,7 @@ func ExampleAdvancedFiltering() {
 	fmt.Printf("Advanced filter request: %+v\n", searchRequest)
 }
 
-func ExampleNestedStructFiltering() {
+func Example_nestedStructFiltering() {
 	type ComplexFilter struct {
 		UserInfo UserFilter    `filter:"user_info,nested"`
 		Product  ProductFilter `filter:"product,nested"`
@@ -201,7 +201,7 @@ func ExampleNestedStructFiltering() {
 	fmt.Printf("Nested struct filter request: %+v\n", searchRequest)
 }
 
-func ExampleTypeSafeArrayFilter() {
+func Example_typeSafeArrayFilter() {
 	builder := NewBuilder()
 
 	builder.AddFilter("tags", "IN", []string{"golang", "rust", "python"})
@@ -215,7 +215,7 @@ func ExampleTypeSafeArrayFilter() {
 	fmt.Printf("Type-safe array filter request: %+v\n", searchRequest)
 }
 
-func ExampleClientUsage() {
+func Example_clientUsage() {
 	fmt.Println("Client usage example (requires actual MeiliSearch server):")
 	fmt.Println(`
     // 创建客户端
@@ -231,7 +231,7 @@ func ExampleClientUsage() {
     resp, err := client.Search(ctx, "products", &meilisearch.SearchRequest{
         Query: "smartphone",
         Page:  1,
-        HitsPerPage: 20,
+        HitsPerPage: meilisearch.Int64Ptr(20),
     })
 
     // 获取文档

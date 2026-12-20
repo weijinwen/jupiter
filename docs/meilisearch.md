@@ -27,6 +27,8 @@ addr = "http://localhost:7700"
 apiKey = "your-api-key"
 # 建连超时时间（传给 net.Dialer.Timeout，不是请求总超时）
 timeout = "3000ms"
+# 单次 HTTP 请求总超时时间，0 表示不限制（默认 0）
+requestTimeout = "0s"
 # 保持连接时间
 keepAlive = "30s"
 # 最大空闲连接数
@@ -41,8 +43,14 @@ disableKeepAlives = false
 maxConnsPerHost = 100
 # 响应头超时时间
 responseHeaderTimeout = "30s"
-# 创建连接失败时的处理方式（当前字段未生效）
+# 创建连接失败或 HealthCheckOnBuild 探活失败时的处理方式（"panic" 会直接 panic）
 onDialError = "panic"
+# 构建客户端时是否执行健康检查探活，默认 false
+healthCheckOnBuild = false
+# 传输压缩编码，可选 "" / "gzip" / "deflate" / "br"
+contentEncoding = ""
+# 是否跳过 TLS 证书校验，默认 false
+tlsInsecureSkipVerify = false
 # 重试次数
 retry = 2
 # 重试等待时间
@@ -59,7 +67,7 @@ MeiliSearch 组件提供了多个功能开关，可以根据需要启用或禁�
 
 ```toml
 [jupiter.search.default]
-# 是否启用调试模式（当前字段未生效；调试输出由运行环境 xdebug.IsDevelopmentMode() 决定）
+# 是否启用调试模式（打印请求方法与路径，开发模式下默认也会输出）
 debug = false
 # 是否启用指标收集
 enableMetric = true
@@ -74,6 +82,7 @@ enableAccessLog = false
 addr = "http://localhost:7700"
 apiKey = "your-api-key"
 timeout = "3000ms"
+requestTimeout = "0s"
 keepAlive = "30s"
 maxIdleConns = 100
 maxIdleConnsPerHost = 100
@@ -85,6 +94,9 @@ onDialError = "panic"
 retry = 2
 retryWaitTime = "200ms"
 slowThreshold = "1s"
+contentEncoding = ""
+tlsInsecureSkipVerify = false
+healthCheckOnBuild = false
 debug = false
 enableMetric = true
 enableAccessLog = false
@@ -167,6 +179,27 @@ func main() {
     fmt.Printf("Found %d results\n", len(resp.Hits))
 }
 ```
+
+### 进阶便捷能力
+
+- **批量写入 / 按条件删除 / 等待任务完成**：
+  - `client.AddDocumentsInBatches(ctx, indexUID, docs, batchSize, primaryKey)`
+  - `client.UpdateDocumentsInBatches(ctx, indexUID, docs, batchSize, primaryKey)`
+  - `client.DeleteDocumentsByFilter(ctx, indexUID, filter)`
+  - `client.WaitForTaskSucceeded(ctx, taskUID, interval)`（任务失败或被取消时返回包装 `ErrTaskFailed` 的错误）
+  - `client.AddDocumentsAndWait` / `UpdateDocumentsAndWait` / `DeleteDocumentsAndWait` / `DeleteDocumentsByFilterAndWait`
+- **泛型结果解码**：
+  - `res, err := meilisearch.SearchAs[Product](ctx, client, "products", &req)`
+  - `items, err := meilisearch.DecodeHits[Product](resp.Hits)`
+- **自定义 JSON 编解码与 SDK 选项**：
+  - `cfg.WithJSONCodec(marshal, unmarshal)`、`cfg.WithSDKOptions(opts...)`（注意：`meilisearch-go` 开启 `contentEncoding` 时响应由压缩编码器直接解码，不经过自定义 `jsonUnmarshal`）
+- **Builder 扩展**：
+  - 分页与基础：`SetIndexUID`、`SetOffset`/`SetLimit`（自动清空 `page`/`hitsPerPage`）、`SetDistinct`、`SetAttributesToCrop`、`SetCropLength`、`SetCropMarker`、`SetMatchingStrategy`、`SetLocales`、`ShowPerformanceDetails`、`IncludeMetadata`
+  - AI / 混合搜索：`SetHybrid`、`SetVector`、`RetrieveVectors`、`SetPersonalize`
+  - 过滤增强：`IS NULL`、`IS NOT NULL`、`IS EMPTY`、`IS NOT EMPTY`、`AddRangeFilter`（`TO`）、`AddGeoBoundingBoxFilter`、`AddUnixTimeRangeFilter`
+  - 错误检查：`BuildE()` / `Err()`
+- **多索引 / 联邦搜索构建器**：
+  - `meilisearch.NewMultiSearchBuilder().AddQuery("movies", b1).AddQuery("books", b2).SetFederation(...).BuildE()`
 
 ## 客户端操作
 
