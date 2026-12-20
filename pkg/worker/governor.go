@@ -18,6 +18,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"strconv"
 	"strings"
@@ -68,7 +69,13 @@ func handleTasks(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
-	writeOK(w, s.Tasks())
+	tasks := s.Tasks()
+	for _, task := range tasks {
+		if task.LastRun != nil && task.LastRun.ID != 0 && r.URL.Query().Get("includeOutput") != "true" {
+			task.LastRun.Output = ""
+		}
+	}
+	writeOK(w, tasks)
 }
 
 // handleLogs GET /worker/logs?task=&status=&page=&pageSize=&start=&end= 分页查询执行日志
@@ -82,8 +89,9 @@ func handleLogs(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	q := LogQuery{
-		Task:   strings.TrimSpace(r.URL.Query().Get("task")),
-		Status: strings.TrimSpace(r.URL.Query().Get("status")),
+		Summary: r.URL.Query().Get("includeOutput") != "true",
+		Task:    strings.TrimSpace(r.URL.Query().Get("task")),
+		Status:  strings.TrimSpace(r.URL.Query().Get("status")),
 	}
 	if v := r.URL.Query().Get("page"); v != "" {
 		if n, err := strconv.Atoi(v); err == nil {
@@ -199,7 +207,7 @@ type runRequest struct {
 	Task string `json:"task"`
 }
 
-// handleTaskRun POST /worker/tasks/run 手动触发任意已注册命令一次（异步）
+// handleTaskRun POST /worker/tasks/run 手动触发已授权的任务一次（异步）
 func handleTaskRun(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodPost {
 		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
@@ -218,11 +226,16 @@ func handleTaskRun(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "task is required")
 		return
 	}
-	if err := s.RunOnce(req.Task); err != nil {
+	id, err := s.RunOnceID(req.Task)
+	if errors.Is(err, errTaskStore) {
+		writeError(w, http.StatusServiceUnavailable, err.Error())
+		return
+	}
+	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	writeOK(w, map[string]any{"task": req.Task, "triggered": true})
+	writeOK(w, map[string]any{"task": req.Task, "triggered": true, "run_id": id})
 }
 
 // RegisterGovernorHandlers registers worker management routes on the governor's mux.
@@ -232,4 +245,130 @@ func RegisterGovernorHandlers(register func(string, http.HandlerFunc)) {
 	register("/worker/tasks/enable", handleTaskEnable)
 	register("/worker/tasks/update", handleTaskUpdate)
 	register("/worker/tasks/run", handleTaskRun)
+	register("/worker/tasks/stop", handleTaskStop)
+	register("/worker/logs/stream", handleStream)
+	register("/worker/logs/detail", handleLogDetail)
+}
+
+func handleTaskStop(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, 405, "method not allowed")
+		return
+	}
+	s := currentScheduler(w)
+	if s == nil {
+		return
+	}
+	var req struct {
+		RunID string `json:"run_id"`
+	}
+	if json.NewDecoder(r.Body).Decode(&req) != nil || req.RunID == "" {
+		writeError(w, 400, "run_id is required")
+		return
+	}
+	if err := s.StopRun(req.RunID); err != nil {
+		writeError(w, 404, err.Error())
+		return
+	}
+	writeOK(w, map[string]any{"run_id": req.RunID, "cancellation_requested": true})
+}
+
+func handleLogDetail(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, 405, "method not allowed")
+		return
+	}
+	s := currentScheduler(w)
+	if s == nil {
+		return
+	}
+	id, err := strconv.ParseUint(r.URL.Query().Get("id"), 10, 64)
+	if err != nil || id == 0 {
+		writeError(w, 400, "log id is required")
+		return
+	}
+	store := s.getStore()
+	if store == nil {
+		writeError(w, 404, "no log store")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+	defer cancel()
+	var log TaskLog
+	res := store.db.WithContext(ctx).Table(store.logTable).Where("id = ?", id).Limit(1).Find(&log)
+	if res.Error != nil {
+		writeError(w, 500, "log lookup failed")
+		return
+	}
+	if res.RowsAffected == 0 {
+		writeError(w, 404, "log not found")
+		return
+	}
+	writeOK(w, log)
+}
+
+// SSE 订阅本机运行中的任务。慢客户端只影响自身，任务写入不会等待浏览器。
+func handleStream(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet {
+		writeError(w, 405, "method not allowed")
+		return
+	}
+	s := currentScheduler(w)
+	if s == nil {
+		return
+	}
+	id := r.URL.Query().Get("run_id")
+	s.mu.Lock()
+	run := s.active[id]
+	s.mu.Unlock()
+	if run == nil {
+		writeError(w, 404, "run not active on this instance")
+		return
+	}
+	w.Header().Set("Content-Type", "text/event-stream")
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("X-Accel-Buffering", "no")
+	control := http.NewResponseController(w)
+	emit := func(event string, data any) error {
+		_ = control.SetWriteDeadline(time.Now().Add(15 * time.Second))
+		b, err := json.Marshal(data)
+		if err != nil {
+			return err
+		}
+		if _, err := fmt.Fprintf(w, "event: %s\ndata: %s\n\n", event, b); err != nil {
+			return err
+		}
+		return control.Flush()
+	}
+	if emit("start", run.RunInfo) != nil {
+		return
+	}
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+	heartbeat := time.NewTicker(5 * time.Second)
+	defer heartbeat.Stop()
+	offset := 0
+	done := false
+	for {
+		chunk, truncated := run.output.snapshot(offset)
+		offset += len(chunk)
+		if len(chunk) > 0 && emit("output", chunk) != nil {
+			return
+		}
+		if done {
+			_ = emit("end", map[string]bool{"output_truncated": truncated})
+			return
+		}
+		select {
+		case <-r.Context().Done():
+			return
+		case <-run.done:
+			done = true
+		case <-heartbeat.C:
+			if emit("heartbeat", nil) != nil {
+				return
+			}
+		case <-ticker.C:
+		}
+	}
 }

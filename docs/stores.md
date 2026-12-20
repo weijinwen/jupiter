@@ -136,6 +136,13 @@ DROP TABLE `users`;
 # 启动服务（不会自动执行迁移，部署时先执行 migration:run）
 ./app --config=config.toml serve
 
+# 创建文件，填好 Up 和可选的 Down 后再校验
+./app --config=config.toml migration:create create_users mysql
+./app --config=config.toml migration:validate mysql
+
+# 只读预览，可以一次指定多个数据源
+./app --config=config.toml migration:plan mysql postgres
+
 # 执行所有数据源未执行的 SQL 迁移文件（已执行的自动跳过）
 ./app --config=config.toml migration:run
 
@@ -153,8 +160,34 @@ DROP TABLE `users`;
 ./app --config=config.toml --cmd=send-email
 ```
 
-相关 API：
+#### 文件生成、校验与预览
 
+五个内置迁移命令均通过 `worker.RegisterCLI` 注册。governor、`RunOnce` 和定时配置无法执行它们。除 `create` 要求指定一个目标库外，命令省略库名时会处理所有注册数据源。建议在发布脚本显式指定库名，并检查退出码。
+
+| 命令 | 行为 |
+| --- | --- |
+| `migration:create <描述> <库名>` | 在配置的 `migrationDir` 生成 UTC 时间戳开头的 SQL 模板。描述以英文字母开头，后续允许字母、数字和下划线。拒绝同名描述，遇到同秒版本号则顺延。 |
+| `migration:validate [库名...]` | 离线检查文件名、版本冲突、非空 Up、Goose 注解、语句结束分号和语句块配对。空模板需要先填入 SQL。 |
+| `migration:plan [库名...]` | 读取数据库版本历史和校验和，按版本展示 `pending`、`applied`、`unverified`。不建表、不加迁移锁、不执行文件内容。 |
+| `migration:status [库名...]` | 查询每个文件的执行状态与执行时间，继续兼容原有输出。 |
+| `migration:run [库名...]` | 先预检全部选中数据源，再逐库执行，记录新版本校验和。 |
+
+`create` 和 `validate` 自身不打开数据库连接。应用自行注册的初始化逻辑仍会执行。显式注册的 `fs.FS`（包括内嵌文件）可以校验、预览及执行，创建文件需在其源码目录进行。校验检查文件结构，具体 SQL 方言和执行权限仍需在目标环境验证。
+
+#### 已执行文件的校验和
+
+`migration:run` 自动创建 `<迁移历史表>_checksums`（默认 `goose_db_version_checksums`），通过 Goose 的连接记录版本号和原始文件字节的 SHA-256。新表需要建表权限。自定义历史表支持可选的 schema 前缀，名称使用字母、数字和下划线，表名部分最长 53 个字符。建议为 SQL 文件统一换行符，已发布版本需要变更时新增迁移文件。
+
+- 旧版已执行记录没有原始校验和，预览显示 `unverified`，不会用当前文件补写历史校验和。
+- 预览和执行发现已执行文件缺失、校验和不符、孤立校验记录或默认禁止的低版本补跑时会返回错误。开启 `migrationAllowOutOfOrder` 后，预览将低版本补跑标为 `pending out-of-order`。
+- 所有目标通过预检后才开始写入，执行前还会核对文件清单。迁移目录应避免混入带版本号的 Go 迁移文件。已有版本表为空时预检会报错。
+- 预检不提供跨库事务。`NO TRANSACTION` 文件执行后，框架单独用一个事务写入版本号和校验和。若记录失败，已执行的 SQL 仍可能生效。重试前请核查业务数据，MySQL 隐式提交的 DDL 也需留意。
+
+#### 相关 API
+
+- `gorm.CreateSQLMigration(name, description string) (string, error)` 返回创建的文件路径。Go 接口先传库名，命令行先传描述。
+- `gorm.ValidateSQLMigrations(ctx, names ...string) error` 离线校验迁移文件。
+- `gorm.WriteSQLMigrationPlan(ctx, w, names ...string) error` 将预览写入 `io.Writer`。
 - `gorm.AddSQLMigrations(name string, fsys fs.FS, opts ...gorm.SQLMigrationOption) error`：按数据库配置名注册 SQL 迁移文件系统（`os.DirFS`、`embed.FS` + `fs.Sub` 均可）。数据库名或文件系统为空、选项非法、重复注册同名数据库时返回 error。可选参数优先级高于配置项，可用：
   - `gorm.WithSQLMigrationTableName(name)`：自定义迁移历史表名
   - `gorm.WithSQLMigrationLock(bool)`：是否启用迁移锁

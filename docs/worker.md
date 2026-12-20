@@ -296,6 +296,17 @@ app.RegisterWorker("optimize-db", func(ctx context.Context) error {
 
 除一次性命令外，Worker 还支持在应用进程内常驻调度已注册的命令。调度器基于 `github.com/robfig/cron/v3`，由 `Application.Run()` 自动启停，无需额外入口。
 
+### 命令权限与升级
+
+| 注册方式 | 命令行和 `worker.Execute` | 常驻调度 | governor 和 `RunOnce` |
+| --- | --- | --- | --- |
+| `Register`、`RegisterFunc` | 允许 | 显式配置 `tasks` 后允许 | 仅加入调度后允许 |
+| `RegisterResident(cmd, spec)`，非空表达式 | 允许 | 允许 | 允许 |
+| `RegisterManual(cmd)` | 允许 | 可通过配置加入 | 允许 |
+| `RegisterCLI(name, fn)` | 允许 | 禁止 | 禁止 |
+
+升级时，如果一次性命令仍需从后台执行，把注册改为 `worker.RegisterManual(&handler.DetailsSyncToSearchCommand{})`。敏感操作使用 `worker.RegisterCLI("init-data", initData)`，即使写入 TOML 也无法调度。内置的五个 `migration:*` 命令均采用此模式。相同名字重新注册会替换原有权限。
+
 ### 配置
 
 常驻任务有两个来源，调度器启动时合并：
@@ -346,7 +357,7 @@ worker.Register(&handler.DetailsSyncToSearchCommand{})
 - **并发**：同一任务默认串行，上一次未结束时下一次触发被跳过并记日志；`concurrent = true` 放开。
 - **异常处理**：任务执行 panic 会被 recover 并记录堆栈；非法配置（未注册的命令名、空 `spec`、非法表达式）只记 Error 日志并跳过该项，不影响其余任务，也不阻塞启动。
 - **停止**：收到 SIGINT/SIGTERM 时，应用并行关闭调度器和服务器。调度器停止触发新任务，取消在跑任务的上下文，最多等待 `stopTimeout`，超时记 Warn 日志。
-- **未实现字段**：旧配置中的 `distributedTask`、`waitLockTime`、`concurrentDelay` 暂未实现，会被忽略且不报错（多实例部署时每个实例都会各自调度，需要外部保证不重复执行）。
+- **分布式调度**使用任务级 `distributed = true`。默认各实例独立执行。旧字段 `distributedTask`、`waitLockTime`、`concurrentDelay` 仍不生效。
 
 ### 编程接口
 
@@ -373,7 +384,8 @@ defer s.Stop()
 - `Tasks() []TaskInfo`：列出全部已注册命令、类型、启用状态、spec、来源与上次执行结果。
 - `SetEnabled(name string, enabled bool) error`：开启/关闭可调度的常驻任务，立即生效。
 - `UpdateTask(ctx context.Context, name string, update TaskUpdate) error`：修改常驻任务的 `Spec`、`Enabled` 或 `Concurrent`。传入指针指定要修改的字段，`nil` 表示沿用当前值。
-- `RunOnce(name string) error`：手动触发任意已注册命令一次（异步，立即返回）。
+- `RunOnce(name string) error` 异步触发授权任务。`RunOnceID(name string) (string, error)` 还会返回本次执行的标识。
+- `StopRun(runID string) error` 取消本机某次执行的 context。任务需要检查 `ctx.Done()` 或把 `ctx` 传递给数据库、HTTP 等操作。取消不会暂停后续调度，也不会强制终止 goroutine。
 - `Logs(ctx, LogQuery)`：分页查询任务执行日志。
 - `Output(ctx context.Context) io.Writer`：返回当前任务执行的输出 Writer，任务内写入的内容随执行日志落库到 `output` 列；每次写入默认补一个换行（内容已以 `\n` 结尾时不重复补），便于页面按行展示；不在调度任务上下文中时返回 `io.Discard`。
 - `Writeln(ctx context.Context, args ...any)`：向任务输出写入一行，语义同 `fmt.Fprintln`（参数之间加空格、末尾换行）；不在调度任务上下文中时静默丢弃。
@@ -408,18 +420,43 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
     enable = true
     store = "wechat"        # 复用 [jupiter.database.wechat] 连接，留空则不落库
     tablePrefix = "m_"      # 可选，表名前缀，默认 m_
+    storeFailurePolicy = "stop"
+    syncInterval = "5s"     # 同步设置的轮询间隔
+    logRetentionDays = 30   # 示例保留 30 天，默认 0 不清理
+    maxOutputSize = 1048576 # 每次执行输出上限，默认 1 MiB，按字节计算
+
+[jupiter.cron.worker.tasks.aiPrintPoll]
+    spec = "@every 10s"
+    distributed = true
 ```
 
-启动时自动创建两张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
+### 多实例与故障处理
 
-- `<prefix>worker_task_logs`：执行日志，字段 `id, task, status, trigger_type, start_at, end_at, duration_ms, error, output, create_at`。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
+同一组实例使用相同的 `store`、`tablePrefix`、任务注册、时区和 `distributed` 设置。每次管理修改只写指定字段。本机立即应用，其他实例默认每 5 秒读取一次 `spec`、`enabled` 和 `concurrent`。同步间隔内各实例显示的配置可能不同。
+
+分布式任务使用数据库时间和 30 秒租约，每 10 秒续租一次。续租失败会请求取消任务。释放时核对持有者，过期租约可以重新领取。定时触发按计划时间去重，`@every` 按固定时间边界对齐。启动立即执行在 30 秒内去重。手动触发只争抢租约，不占用下一次计划。开启分布式后即使设置 `concurrent = true` 也保持互斥。进程崩溃、失联或任务忽略取消，都可能造成漏执行或重叠，业务写入仍需幂等。
+
+| `storeFailurePolicy` | 初始化或首次同步失败 | 运行中读取设置失败 |
+| --- | --- | --- |
+| `stop`（默认） | `Start` 返回错误，应用钩子记录错误并保持调度器关闭 | 暂停新执行，下次成功同步后恢复 |
+| `retry` | 间隔 1 秒，最多尝试 3 次，仍失败则停止调度 | 同 `stop` |
+| `memory` | 允许按本地默认值运行，本次进程内修改不持久化 | 继续使用最近的设置 |
+
+分布式任务必须配置存储且禁止 `memory`。未配置存储的普通任务仍可在内存中使用。启用日志清理后，启动时和之后每 24 小时按 `create_at` 分批清理，每批最多 500 条。输出采集达到上限后停止追加，结果中的 `output_truncated` 标记截断。
+
+### 数据表
+
+启动时自动创建三张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
+
+- `<prefix>worker_task_logs`：执行日志，字段 `id, run_id, task, status, trigger_type, start_at, end_at, duration_ms, error, output, output_truncated, create_at`。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
 - `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补充 `spec` 和 `concurrent`，已有启停设置会保留。
+- `<prefix>worker_task_leases` 保存分布式任务的持有者、到期时间、最近领取的定时周期和启动触发时间。
 
-日志记录粒度：每次执行一条，`status` 取 `success` / `failed` / `panic` / `timeout` / `skipped`（并发跳过也记录）；`trigger_type` 取 `cron` / `immediately` / `manual`。
+任务结束时写入一条日志，`status` 取 `success` / `failed` / `panic` / `timeout` / `cancelled` / `skipped`（并发跳过也记录）；`trigger_type` 取 `cron` / `immediately` / `manual`。
 
-调度器启动时从表中读取 `spec`、`enabled` 和 `concurrent`，已有设置优先于代码和 TOML 默认值。启动同步会删除当前代码已不再注册的任务状态，执行日志继续保留。共用一个数据源的应用如果注册了不同的任务，应配置不同的 `tablePrefix`。
+调度器启动时从表中读取 `spec`、`enabled` 和 `concurrent`，已有设置优先于代码和 TOML 默认值。含有分布式任务的调度器保留未注册任务状态，便于滚动升级。其他调度器启动同步时会删除当前代码已不再注册的任务状态，执行日志继续保留。共用一个数据源的应用如果注册了不同的任务，应配置不同的 `tablePrefix`。
 
-直接修改表记录在调度器下次启动时读取。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。
+直接修改上述三个字段会在下一次轮询时生效。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。
 
 ### governor 管理端点
 
@@ -442,11 +479,24 @@ curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' \
     -H 'Content-Type: application/json' \
     -d '{"task":"aiPrintPoll","spec":"*/5 * * * *","concurrent":true}'
 
-# 手动触发任意已注册命令一次（异步执行，遵循并发跳过规则）
+# 手动触发已授权任务，返回 run_id。已受理的执行仍可能因并发限制而跳过。
 curl -X POST 'http://127.0.0.1:9093/worker/tasks/run' \
     -H 'Content-Type: application/json' \
     -d '{"task":"aiPrintPoll"}'
+
+# 将 RUN_ID 替换为手动触发响应或 runs 列表中的 run_id
+curl -N 'http://127.0.0.1:9093/worker/logs/stream?run_id=RUN_ID'
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/stop' -H 'Content-Type: application/json' -d '{"run_id":"RUN_ID"}'
+
+# 已结束的任务按日志主键获取正文
+curl 'http://127.0.0.1:9093/worker/logs/detail?id=123'
 ```
+
+`state` 取 `idle`、`running`、`paused`、`invalid` 或 `unavailable`。`next_run_at` 为下次计划时间（RFC 3339），无计划时省略。`manual` 表示允许手动执行，`runs` 包含当前实例的执行标识、任务名、触发来源和开始时间。停止和 SSE 请求应发往执行实例，已结束或其他实例的执行返回 404。
+
+SSE 从已采集的内容开始，事件依次包含 `start`、增量 `output`（JSON 字符串）、周期性 `heartbeat`、最终 `end`。接收端在 `end` 后关闭连接。任务输出由 `worker.Output(ctx)` 或 `worker.Writeln` 提供。进程意外退出可能丢失尚未落库的输出。
+
+HTTP 日志列表和任务列表中的已落库结果默认省略正文内容。旧客户端可加 `?includeOutput=true`，也可按需读取详情。Go 接口 `Logs` 默认仍返回正文，设置 `LogQuery.Summary = true` 可跳过读取正文。
 
 任务列表用 `resident` 标记常驻任务，`oneshot` 标记一次性命令。`source` 的值为 `code`、`toml` 或 `code+toml`，表示默认配置来源。只有常驻任务支持修改调度设置。更新请求至少包含 `spec`、`enabled`、`concurrent` 中的一个字段。省略的字段沿用当前值。
 
@@ -458,8 +508,8 @@ curl -X POST 'http://127.0.0.1:9093/worker/tasks/run' \
 4. **超时时间从命令开始执行（`Stage_BeforeRun` 钩子执行）时开始计算**：`conf.OnLoaded` 阶段只解析 `--cmd-timeout`（格式错误时回落到默认 30m），真正创建 `context.WithTimeout` 是命令即将执行时
 5. **命令执行依赖配置加载触发 `OnLoaded`**，命令行请携带 `--config=...`
 6. **常驻调度与一次性命令互斥**：本次以 `run <task>`、`migration:*` 或 `--cmd` 方式启动时不会启动常驻调度器；常驻调度器停止时不会调用 `os.Exit`，走正常优雅停止流程
-7. **任务日志存储需先配置 `store`**：`store` 指定的 gorm 数据源必须已初始化（应用里 `gorm.StdConfig(name).MustSingleton()` 之后才存在），否则调度器启动时记 Error 并降级为内存态，不阻塞启动
-8. **调度设置持久化**。配置 `store` 后，管理接口在数据库写入成功后应用修改。同步失败时调度器启动报错，运行期间写入失败时管理接口返回错误。
+7. **任务日志存储需先配置 `store`**：`store` 指定的 gorm 数据源必须已初始化（应用里 `gorm.StdConfig(name).MustSingleton()` 之后才存在），否则按 `storeFailurePolicy` 处理，默认不会启动调度器
+8. **调度设置持久化**。配置 `store` 后，管理接口在数据库写入成功后应用修改。运行期间写入失败时管理接口返回错误。
 
 ## 完整示例
 

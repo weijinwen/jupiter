@@ -106,10 +106,10 @@ func TestTaskStoreStatesAndTablePrefix(t *testing.T) {
 	assert.Equal(t, "custom_worker_task_states", store.stateTable)
 
 	ctx := context.Background()
-	require.NoError(t, store.saveTask(ctx, "a", TaskConfig{Enable: boolPtr(false)}))
-	require.NoError(t, store.saveTask(ctx, "b", TaskConfig{}))
+	require.NoError(t, store.saveTask(ctx, "a", TaskConfig{Enable: boolPtr(false)}, nil))
+	require.NoError(t, store.saveTask(ctx, "b", TaskConfig{}, nil))
 	// 再次保存同一任务应更新而非重复插入
-	require.NoError(t, store.saveTask(ctx, "a", TaskConfig{Spec: farSpec, Concurrent: true}))
+	require.NoError(t, store.saveTask(ctx, "a", TaskConfig{Spec: farSpec, Concurrent: true}, nil))
 
 	var states []TaskState
 	err = store.db.Table(store.stateTable).Order("task").Find(&states).Error

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"unicode/utf8"
 )
 
 // outputKey 任务执行输出在 context 中的键
@@ -28,8 +29,10 @@ type outputKey struct{}
 // taskOutput 采集单次任务执行的输出。
 // 每次 Write 保证内容以换行结尾，便于页面按行展示；并发写入安全。
 type taskOutput struct {
-	mu  sync.Mutex
-	buf bytes.Buffer
+	mu        sync.Mutex
+	buf       bytes.Buffer
+	limit     int
+	truncated bool
 }
 
 // Write 追加一次输出，内容未以 \n 结尾时自动补一个换行
@@ -39,11 +42,35 @@ func (o *taskOutput) Write(p []byte) (int, error) {
 	}
 	o.mu.Lock()
 	defer o.mu.Unlock()
-	o.buf.Write(p)
-	if p[len(p)-1] != '\n' {
-		o.buf.WriteByte('\n')
+	if o.truncated {
+		return len(p), nil
+	}
+	remaining := o.limit - o.buf.Len()
+	if len(p) > remaining {
+		// 截断时保留 UTF-8 字符边界。
+		for remaining > 0 && !utf8.RuneStart(p[remaining]) {
+			remaining--
+		}
+		o.buf.Write(p[:remaining])
+		o.truncated = true
+	} else {
+		o.buf.Write(p)
+		if p[len(p)-1] != '\n' {
+			if o.buf.Len() < o.limit {
+				o.buf.WriteByte('\n')
+			} else {
+				o.truncated = true
+			}
+		}
 	}
 	return len(p), nil
+}
+
+// snapshot 只复制订阅者尚未读取的字节。
+func (o *taskOutput) snapshot(offset int) (string, bool) {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return string(o.buf.Bytes()[offset:]), o.truncated
 }
 
 // String 返回已采集的全部输出
@@ -55,7 +82,7 @@ func (o *taskOutput) String() string {
 
 // withOutput 为任务执行上下文注入输出采集器
 func withOutput(ctx context.Context) (context.Context, *taskOutput) {
-	output := &taskOutput{}
+	output := &taskOutput{limit: 1 << 20}
 	return context.WithValue(ctx, outputKey{}, output), output
 }
 

@@ -38,6 +38,8 @@ const (
 	TaskStatusPanic = "panic"
 	// TaskStatusTimeout 执行超时
 	TaskStatusTimeout = "timeout"
+	// TaskStatusCancelled 执行上下文被取消
+	TaskStatusCancelled = "cancelled"
 	// TaskStatusSkipped 上次未结束，本次触发被跳过
 	TaskStatusSkipped = "skipped"
 )
@@ -54,16 +56,18 @@ const (
 
 // TaskLog 一次任务执行的日志记录
 type TaskLog struct {
-	ID         uint64 `json:"id" gorm:"column:id;primaryKey;autoIncrement"`
-	Task       string `json:"task" gorm:"column:task"`
-	Status     string `json:"status" gorm:"column:status"`
-	Trigger    string `json:"trigger" gorm:"column:trigger_type"`
-	StartAt    int64  `json:"start_at" gorm:"column:start_at"`
-	EndAt      int64  `json:"end_at" gorm:"column:end_at"`
-	DurationMs int64  `json:"duration_ms" gorm:"column:duration_ms"`
-	Error      string `json:"error" gorm:"column:error"`
-	Output     string `json:"output" gorm:"column:output"`
-	CreateAt   int64  `json:"create_at" gorm:"column:create_at"`
+	RunID           string `json:"run_id" gorm:"column:run_id"`
+	OutputTruncated bool   `json:"output_truncated" gorm:"column:output_truncated"`
+	ID              uint64 `json:"id" gorm:"column:id;primaryKey;autoIncrement"`
+	Task            string `json:"task" gorm:"column:task"`
+	Status          string `json:"status" gorm:"column:status"`
+	Trigger         string `json:"trigger" gorm:"column:trigger_type"`
+	StartAt         int64  `json:"start_at" gorm:"column:start_at"`
+	EndAt           int64  `json:"end_at" gorm:"column:end_at"`
+	DurationMs      int64  `json:"duration_ms" gorm:"column:duration_ms"`
+	Error           string `json:"error" gorm:"column:error"`
+	Output          string `json:"output" gorm:"column:output"`
+	CreateAt        int64  `json:"create_at" gorm:"column:create_at"`
 }
 
 // TaskState 常驻任务的持久化调度设置。
@@ -98,6 +102,7 @@ func (state TaskState) apply(config TaskConfig) TaskConfig {
 
 // LogQuery 任务执行日志查询条件
 type LogQuery struct {
+	Summary bool // 列表省略输出正文
 	// Task 按任务名过滤
 	Task string
 	// Status 按执行状态过滤
@@ -131,6 +136,7 @@ type taskStore struct {
 	db         *gorm.DB
 	logTable   string
 	stateTable string
+	leaseTable string
 }
 
 // newTaskStore 按数据源名创建存储，并自动建表。
@@ -154,6 +160,7 @@ func newTaskStore(name, tablePrefix string) (*taskStore, error) {
 		db:         db,
 		logTable:   prefix + "worker_task_logs",
 		stateTable: prefix + "worker_task_states",
+		leaseTable: prefix + "worker_task_leases",
 	}
 	if err := store.migrate(); err != nil {
 		return nil, err
@@ -277,6 +284,10 @@ func (t *taskStore) migrate() error {
 		return fmt.Errorf("unsupported database dialect for worker task store: %s", dialect)
 	}
 
+	stmts = append(stmts, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+        task VARCHAR(128) PRIMARY KEY, owner_id VARCHAR(64) NOT NULL,
+        expires_at BIGINT NOT NULL, last_slot BIGINT NOT NULL, last_start BIGINT NOT NULL
+    )`, t.quote(t.leaseTable)))
 	for _, stmt := range stmts {
 		if err := t.db.Exec(stmt).Error; err != nil {
 			return fmt.Errorf("create worker task table failed: %w", err)
@@ -288,6 +299,8 @@ func (t *taskStore) migrate() error {
 	}
 	for _, column := range []struct{ table, name, definition string }{
 		{t.logTable, "output", outputType},
+		{t.logTable, "run_id", "VARCHAR(64)"},
+		{t.logTable, "output_truncated", "BOOLEAN"},
 		{t.stateTable, "spec", "TEXT"},
 		{t.stateTable, "concurrent", "BOOLEAN"},
 	} {
@@ -343,6 +356,9 @@ func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64
 		return []TaskLog{}, 0, nil
 	}
 
+	if q.Summary {
+		query = query.Select("id, run_id, task, status, trigger_type, start_at, end_at, duration_ms, " + t.quote("error") + ", output_truncated, create_at")
+	}
 	logs := make([]TaskLog, 0, q.PageSize)
 	err := query.Order("id DESC").
 		Offset((q.Page - 1) * q.PageSize).
@@ -356,8 +372,10 @@ func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64
 
 // syncTasks 补齐常驻任务设置，并清理已从命令注册表移除的任务状态。
 func (t *taskStore) syncTasks(ctx context.Context, tasks map[string]TaskConfig, commands map[string]struct{}) error {
+	shared := false
 	seeds := make([]TaskState, 0, len(tasks))
 	for name, config := range tasks {
+		shared = shared || config.Distributed
 		seeds = append(seeds, newTaskState(name, config))
 	}
 	sort.Slice(seeds, func(i, j int) bool { return seeds[i].Task < seeds[j].Task })
@@ -376,7 +394,8 @@ func (t *taskStore) syncTasks(ctx context.Context, tasks map[string]TaskConfig, 
 		for _, state := range states {
 			config, scheduled := tasks[state.Task]
 			if !scheduled {
-				if _, registered := commands[state.Task]; !registered {
+				// 滚动发布期间其他实例可能仍使用本机未注册的任务。
+				if _, registered := commands[state.Task]; !shared && !registered {
 					removedIDs = append(removedIDs, state.ID)
 				}
 				continue
@@ -413,17 +432,41 @@ func (t *taskStore) loadTask(ctx context.Context, name string) (TaskState, error
 	return state, err
 }
 
-// saveTask 保存单次修改后的完整调度设置。
-func (t *taskStore) saveTask(ctx context.Context, name string, config TaskConfig) error {
+// saveTask 仅覆盖本次指定的字段，避免多实例修改不同字段时相互覆盖。
+func (t *taskStore) saveTask(ctx context.Context, name string, config TaskConfig, update *TaskUpdate) error {
+	columns := []string{"update_at"}
+	if update == nil || update.Spec != nil {
+		columns = append(columns, "spec")
+	}
+	if update == nil || update.Enabled != nil {
+		columns = append(columns, "enabled")
+	}
+	if update == nil || update.Concurrent != nil {
+		columns = append(columns, "concurrent")
+	}
 	state := newTaskState(name, config)
 	return t.db.WithContext(ctx).Table(t.stateTable).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "task"}},
-		DoUpdates: clause.AssignmentColumns([]string{"spec", "enabled", "concurrent", "update_at"}),
+		DoUpdates: clause.AssignmentColumns(columns),
 	}).Create(&state).Error
 }
 
 // CleanupLogs 删除 create_at 早于 before 的执行日志
 func (t *taskStore) CleanupLogs(ctx context.Context, before int64) (int64, error) {
-	res := t.db.WithContext(ctx).Table(t.logTable).Where("create_at < ?", before).Delete(nil)
-	return res.RowsAffected, res.Error
+	var total int64
+	for {
+		var ids []uint64
+		db := t.db.WithContext(ctx).Table(t.logTable)
+		if err := db.Where("create_at < ?", before).Order("id").Limit(500).Pluck("id", &ids).Error; err != nil {
+			return total, err
+		}
+		if len(ids) == 0 {
+			return total, nil
+		}
+		res := t.db.WithContext(ctx).Table(t.logTable).Where("id IN ? AND create_at < ?", ids, before).Delete(&TaskLog{})
+		total += res.RowsAffected
+		if res.Error != nil || len(ids) < 500 {
+			return total, res.Error
+		}
+	}
 }

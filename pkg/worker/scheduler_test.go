@@ -433,12 +433,17 @@ func TestSchedulerConfigFromConf(t *testing.T) {
     withSeconds = true
     immediatelyRun = true
     stopTimeout = "5s"
+    storeFailurePolicy = "retry"
+    syncInterval = "3s"
+    maxOutputSize = 256
+    logRetentionDays = 5
 
 [jupiter.cron.worker.tasks.aiPrintPoll]
     spec = "@every 10s"
     enable = true
     concurrent = true
     timeout = "2m"
+    distributed = true
 
 [jupiter.cron.worker.tasks.defaultOn]
     spec = "*/5 * * * *"
@@ -449,6 +454,11 @@ func TestSchedulerConfigFromConf(t *testing.T) {
 	assert.True(t, cfg.WithSeconds)
 	assert.True(t, cfg.ImmediatelyRun)
 	assert.Equal(t, 5*time.Second, cfg.StopTimeout)
+	assert.Equal(t, "retry", cfg.StoreFailurePolicy)
+	assert.Equal(t, 3*time.Second, cfg.SyncInterval)
+	assert.Equal(t, 256, cfg.MaxOutputSize)
+	assert.Equal(t, 5, cfg.LogRetentionDays)
+	assert.True(t, cfg.Tasks["aiPrintPoll"].Distributed)
 	require.Contains(t, cfg.Tasks, "aiPrintPoll")
 	assert.Equal(t, "@every 10s", cfg.Tasks["aiPrintPoll"].Spec)
 	assert.True(t, cfg.Tasks["aiPrintPoll"].enabled())
@@ -593,7 +603,7 @@ func TestSchedulerConcurrentStopWaitsForRunningTask(t *testing.T) {
 		<-release
 		return ctx.Err()
 	})
-	s := startScheduler(t, &SchedulerConfig{Enable: true, StopTimeout: time.Second})
+	s := startScheduler(t, &SchedulerConfig{Enable: true, StopTimeout: time.Second, Tasks: map[string]TaskConfig{"slow": {Spec: farSpec}}})
 	require.NoError(t, s.RunOnce("slow"))
 	<-running
 
@@ -1145,7 +1155,7 @@ func TestSchedulerRunOnceManual(t *testing.T) {
 	dsnName := registerTestDB(t)
 
 	var calls int32
-	Register(&testCommand{name: "manual", fn: func(ctx context.Context) error {
+	RegisterManual(&testCommand{name: "manual", fn: func(ctx context.Context) error {
 		atomic.AddInt32(&calls, 1)
 		return nil
 	}})

@@ -24,6 +24,7 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -312,6 +313,7 @@ type sqlMigrationTarget struct {
 	opts      sqlMigrationOptions
 	config    *Config
 	configErr error
+	files     []migrationFile
 }
 
 func (t *sqlMigrationTarget) dialectLabel() string {
@@ -388,7 +390,7 @@ func resolveSQLMigration(name string) (*sqlMigrationTarget, error) {
 // 支持 migration:run / migration:status 后直接跟配置名，也兼容 run migration:run <name>。
 func migrationFilterArgs(subcommand string, args []string) []string {
 	switch subcommand {
-	case "migration:run", "migration:status":
+	case "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan":
 		return args
 	case "run":
 		if len(args) > 1 {
@@ -418,11 +420,27 @@ func RunSQLMigrations(ctx context.Context, names ...string) error {
 
 // runSQLMigrationsForNames 按配置名升序顺序执行；失败即停并在错误中列出未执行的数据源。
 func runSQLMigrationsForNames(ctx context.Context, names []string) error {
+	targets := make([]*sqlMigrationTarget, 0, len(names))
 	for i, name := range names {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := runSQLMigrationDatabase(ctx, name); err != nil {
+		target, err := planTarget(ctx, name, io.Discard)
+		if err != nil {
+			if len(names) == 1 {
+				return fmt.Errorf("sql migrate database %s: preflight: %w", name, err)
+			}
+			remaining := append(slices.Clone(names[:i]), names[i+1:]...)
+			return fmt.Errorf("sql migrate database %s: preflight: %w; remaining databases not executed: %s", name, err, strings.Join(remaining, ", "))
+		}
+		targets = append(targets, target)
+	}
+	for i, target := range targets {
+		name := target.name
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if err := runSQLMigrationDatabase(ctx, target); err != nil {
 			remaining := names[i+1:]
 			if len(remaining) > 0 {
 				return fmt.Errorf("sql migrate database %s: %w; remaining databases not executed: %s",
@@ -450,11 +468,7 @@ func runSQLMigrationCommand(ctx context.Context) error {
 	return runSQLMigrationsForNames(ctx, selected)
 }
 
-func runSQLMigrationDatabase(ctx context.Context, name string) error {
-	target, err := resolveSQLMigration(name)
-	if err != nil {
-		return err
-	}
+func runSQLMigrationDatabase(ctx context.Context, target *sqlMigrationTarget) error {
 	sqlDB, dialector, err := target.openDB()
 	if err != nil {
 		return err
@@ -470,8 +484,25 @@ func runSQLMigrationDatabase(ctx context.Context, name string) error {
 		}
 		defer sqlDB.Close()
 	}
-	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, true)
+	store, err := newChecksumStore(target, dialect)
 	if err != nil {
+		return err
+	}
+	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, store)
+	if err != nil {
+		return err
+	}
+	// verifiedFS 校验打开的文件内容。消失的文件不会被 Goose 打开，需另行核对清单。
+	sources := provider.ListSources()
+	if len(sources) != len(target.files) {
+		return errors.New("migration file list changed after preflight")
+	}
+	for i, source := range sources {
+		if source.Version != target.files[i].version || source.Path != target.files[i].name {
+			return fmt.Errorf("migration file list changed after preflight at %s", source.Path)
+		}
+	}
+	if err = store.ensure(ctx, sqlDB); err != nil {
 		return err
 	}
 	xlog.Jupiter().Info("sql migrate start", target.logFields()...)
@@ -544,7 +575,7 @@ func readSQLMigrationStatus(ctx context.Context, target *sqlMigrationTarget) ([]
 	if err != nil {
 		return nil, err
 	}
-	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, false)
+	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -697,19 +728,19 @@ func openMySQLLockPool(dialector gorm.Dialector) (*sql.DB, error) {
 	return pool, nil
 }
 
-func newSQLMigrationProvider(target *sqlMigrationTarget, sqlDB *sql.DB, dialect goose.Dialect, withLock bool) (*goose.Provider, error) {
+func newSQLMigrationProvider(target *sqlMigrationTarget, sqlDB *sql.DB, dialect goose.Dialect, store *checksumStore) (*goose.Provider, error) {
 	opts := []goose.ProviderOption{
 		goose.WithDisableGlobalRegistry(true),
 		goose.WithVerbose(target.opts.verbose),
 		goose.WithLogger(gooseZapLogger{fields: target.logFields()}),
 	}
-	if target.opts.tableName != "" {
+	if store == nil && target.opts.tableName != "" {
 		opts = append(opts, goose.WithTableName(target.opts.tableName))
 	}
 	if target.opts.allowOutOfOrder {
 		opts = append(opts, goose.WithAllowOutofOrder(true))
 	}
-	if withLock && target.opts.lock {
+	if store != nil && target.opts.lock {
 		switch dialect {
 		case goose.DialectMySQL:
 			locker, err := lock.NewMySQLTableLocker(target.opts.mysqlLockerOptions...)
@@ -724,6 +755,10 @@ func newSQLMigrationProvider(target *sqlMigrationTarget, sqlDB *sql.DB, dialect 
 			}
 			opts = append(opts, goose.WithSessionLocker(locker))
 		}
+	}
+	if store != nil {
+		opts = append(opts, goose.WithStore(store))
+		dialect = goose.DialectCustom
 	}
 	return goose.NewProvider(dialect, sqlDB, target.fsys, opts...)
 }
@@ -762,8 +797,32 @@ func (l gooseZapLogger) Fatalf(format string, v ...any) {
 }
 
 func init() {
-	worker.RegisterFunc("migration:run", runSQLMigrationCommand)
-	worker.RegisterFunc("migration:status", func(ctx context.Context) error {
+	worker.RegisterCLI("migration:run", runSQLMigrationCommand)
+	worker.RegisterCLI("migration:create", func(ctx context.Context) error {
+		args := migrationCommandFilterArgs()
+		if len(args) != 2 {
+			return errors.New("usage: migration:create <description> <database>")
+		}
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		path, err := CreateSQLMigration(args[1], args[0])
+		if err == nil {
+			fmt.Println(path)
+		}
+		return err
+	})
+	worker.RegisterCLI("migration:validate", func(ctx context.Context) error {
+		if err := ValidateSQLMigrations(ctx, migrationCommandFilterArgs()...); err != nil {
+			return err
+		}
+		fmt.Println("SQL migration files valid")
+		return nil
+	})
+	worker.RegisterCLI("migration:plan", func(ctx context.Context) error {
+		return WriteSQLMigrationPlan(ctx, os.Stdout, migrationCommandFilterArgs()...)
+	})
+	worker.RegisterCLI("migration:status", func(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return err
 		}

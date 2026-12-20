@@ -166,7 +166,7 @@ func TestGovernorRunEndpoint(t *testing.T) {
 	resetRegistry(t)
 
 	var calls int32
-	Register(&testCommand{name: "manual", fn: func(ctx context.Context) error {
+	RegisterManual(&testCommand{name: "manual", fn: func(ctx context.Context) error {
 		atomic.AddInt32(&calls, 1)
 		return nil
 	}})

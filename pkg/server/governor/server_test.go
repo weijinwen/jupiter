@@ -102,6 +102,9 @@ func TestGovernorKeepsManagementRoutesOnItsOwnMux(t *testing.T) {
 		{http.MethodGet, "/worker/logs", http.StatusServiceUnavailable, "cron scheduler not started"},
 		{http.MethodPost, "/worker/tasks/enable", http.StatusServiceUnavailable, "cron scheduler not started"},
 		{http.MethodPost, "/worker/tasks/run", http.StatusServiceUnavailable, "cron scheduler not started"},
+		{http.MethodPost, "/worker/tasks/stop", http.StatusServiceUnavailable, "cron scheduler not started"},
+		{http.MethodGet, "/worker/logs/stream", http.StatusServiceUnavailable, "cron scheduler not started"},
+		{http.MethodGet, "/worker/logs/detail", http.StatusServiceUnavailable, "cron scheduler not started"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.method+" "+tc.path, func(t *testing.T) {

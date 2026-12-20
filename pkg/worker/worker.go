@@ -58,6 +58,8 @@ type commandRegistry struct {
 	commands map[string]Command
 	// residents 记录常驻调度命令的默认 cron 表达式（命令名 → spec）
 	residents map[string]string
+	manual    map[string]bool
+	cliOnly   map[string]bool
 }
 
 // Register 注册命令（支持重复注册，后面的覆盖前面的）。
@@ -67,6 +69,8 @@ func (r *commandRegistry) Register(cmd Command) {
 	defer r.mu.Unlock()
 	name := cmd.Name()
 	r.commands[name] = cmd
+	delete(r.manual, name)
+	delete(r.cliOnly, name)
 	delete(r.residents, name)
 }
 
@@ -77,6 +81,8 @@ func (r *commandRegistry) RegisterResident(cmd Command, spec string) {
 	defer r.mu.Unlock()
 	name := cmd.Name()
 	r.commands[name] = cmd
+	delete(r.manual, name)
+	delete(r.cliOnly, name)
 	if spec == "" {
 		delete(r.residents, name)
 		return
@@ -132,6 +138,10 @@ func (r *commandRegistry) Execute(ctx context.Context, name string) error {
 		return fmt.Errorf("command not found: %s", name)
 	}
 
+	return executeCommand(ctx, name, cmd)
+}
+
+func executeCommand(ctx context.Context, name string, cmd Command) error {
 	start := time.Now()
 	xlog.Jupiter().Info("command start", zap.String("name", name))
 
@@ -168,6 +178,39 @@ func (c *namedCommand) Run(ctx context.Context) error {
 }
 
 // ============ 公开函数 ===========
+
+// RegisterManual 允许一次性命令通过调度器手动触发。
+func RegisterManual(cmd Command) { registry.registerRestricted(cmd, false) }
+
+// RegisterCLI 注册仅可通过命令行或显式 Execute 调用的命令，配置不能将其加入调度。
+func RegisterCLI(name string, fn func(context.Context) error) {
+	registry.registerRestricted(&namedCommand{name: name, fn: fn}, true)
+}
+
+func (r *commandRegistry) registerRestricted(cmd Command, cli bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.manual == nil {
+		r.manual = make(map[string]bool)
+	}
+	if r.cliOnly == nil {
+		r.cliOnly = make(map[string]bool)
+	}
+	name := cmd.Name()
+	r.commands[name] = cmd
+	delete(r.residents, name)
+	r.manual[name], r.cliOnly[name] = !cli, cli
+}
+
+// 同一把锁内检查权限并取出命令，防止执行时被替换。
+func (r *commandRegistry) scheduledCommand(name string, configured, manual bool) (Command, bool) {
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+	cmd, ok := r.commands[name]
+	// 注册可在启动后被覆盖，不能把旧的调度器快照当作新命令的授权。
+	_, resident := r.residents[name]
+	return cmd, ok && !r.cliOnly[name] && (configured || resident || (manual && r.manual[name]))
+}
 
 // Register 注册命令（包级快捷函数）
 func Register(cmd Command) {
