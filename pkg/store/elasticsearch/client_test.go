@@ -15,12 +15,16 @@
 package elasticsearch
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -432,6 +436,174 @@ func TestToBodyReader(t *testing.T) {
 		reader, err := toBodyReader(map[string]any{"query": map[string]any{"match_all": map[string]any{}}})
 		require.NoError(t, err)
 		assert.NotNil(t, reader)
+	})
+
+	t.Run("value Builder and nil pointer", func(t *testing.T) {
+		reader, err := toBodyReader(*NewBuilder().SetQuery("hello"))
+		require.NoError(t, err)
+		raw, err := io.ReadAll(reader)
+		require.NoError(t, err)
+		assert.Contains(t, string(raw), `"query_string"`)
+
+		var nb *Builder
+		reader, err = toBodyReader(nb)
+		require.NoError(t, err)
+		assert.Nil(t, reader)
+	})
+}
+
+func TestBatch1Fixes_BulkSnowflakeAndUpdateDocument(t *testing.T) {
+	t.Run("Bulk 保留 64 位整数精度", func(t *testing.T) {
+		var lines []string
+		client, closeFn := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			for _, line := range splitLines(string(raw)) {
+				if line != "" {
+					lines = append(lines, line)
+				}
+			}
+			_, _ = w.Write([]byte(`{"took":1,"errors":false,"items":[]}`))
+		})
+		defer closeFn()
+
+		const snowflake int64 = 1823456789012345678
+		_, err := client.Index("orders").AddDocuments([]map[string]any{{"id": snowflake, "name": "test"}}, "id")
+		require.NoError(t, err)
+		require.Len(t, lines, 2)
+		assert.Contains(t, lines[0], `"_id":"1823456789012345678"`)
+		assert.Contains(t, lines[1], `"id":1823456789012345678`)
+	})
+
+	t.Run("UpdateDocument 普通 map 自动包裹 doc", func(t *testing.T) {
+		var bodies []string
+		client, closeFn := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			bodies = append(bodies, string(raw))
+			_, _ = w.Write([]byte(`{"result":"updated"}`))
+		})
+		defer closeFn()
+
+		res, err := client.Index("articles").UpdateDocument("1", map[string]any{"title": "y"})
+		require.NoError(t, err)
+		_ = res.Body.Close()
+
+		res, err = client.Index("articles").UpdateDocument("1", map[string]any{"doc": map[string]any{"title": "z"}, "doc_as_upsert": true})
+		require.NoError(t, err)
+		_ = res.Body.Close()
+
+		res, err = client.Index("articles").UpdateDocument("1", map[string]any{"script": map[string]any{"source": "ctx._source.count += 1"}})
+		require.NoError(t, err)
+		_ = res.Body.Close()
+
+		require.Len(t, bodies, 3)
+		assert.Equal(t, `{"doc":{"title":"y"}}`, bodies[0])
+		assert.Contains(t, bodies[1], `"doc_as_upsert":true`)
+		assert.NotContains(t, bodies[2], `"doc"`)
+		assert.Contains(t, bodies[2], `"script"`)
+	})
+}
+
+func TestBatch2Features_ClientAndIndex(t *testing.T) {
+	t.Run("WithContext cancellation", func(t *testing.T) {
+		client, closeFn := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			time.Sleep(100 * time.Millisecond)
+			w.WriteHeader(http.StatusOK)
+		})
+		defer closeFn()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		assert.ErrorIs(t, client.WithContext(ctx).Ping(), context.Canceled)
+		assert.ErrorIs(t, client.Index("articles").WithContext(ctx).Delete(), context.Canceled)
+	})
+
+	t.Run("Batch DeleteDocuments MGet UpdateByQuery Mapping Health SearchAs MultiSearch", func(t *testing.T) {
+		var bulkCalls int32
+		client, closeFn := newTestClient(t, func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_bulk"):
+				call := atomic.AddInt32(&bulkCalls, 1)
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), `"delete"`) {
+					_, _ = w.Write([]byte(`{"took":1,"errors":false,"items":[{"delete":{"_index":"articles","_id":"1","status":200,"result":"deleted"}}]}`))
+					return
+				}
+				if call == 2 {
+					_, _ = w.Write([]byte(`{"took":2,"errors":true,"items":[{"index":{"_index":"articles","_id":"3","status":400,"error":{"type":"mapper_parsing_exception"}}}]}`))
+					return
+				}
+				_, _ = w.Write([]byte(`{"took":1,"errors":false,"items":[{"index":{"_index":"articles","_id":"1","status":201}}]}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_mget"):
+				_, _ = w.Write([]byte(`{"docs":[{"found":true,"_source":{"id":"1","title":"hello"}},{"found":false}]}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_update_by_query"):
+				_, _ = w.Write([]byte(`{"updated":2}`))
+			case r.Method == http.MethodPut && strings.HasSuffix(r.URL.Path, "/_mapping"):
+				_, _ = w.Write([]byte(`{"acknowledged":true}`))
+			case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/_mapping"):
+				_, _ = w.Write([]byte(`{"articles":{"mappings":{"properties":{"title":{"type":"text"}}}}}`))
+			case r.Method == http.MethodGet && r.URL.Path == "/_cluster/health":
+				_, _ = w.Write([]byte(`{"cluster_name":"my-es","status":"green","number_of_nodes":3}`))
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/_search"):
+				_, _ = w.Write([]byte(`{"took":3,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_source":{"id":"1","title":"go"}}]}}`))
+			case r.Method == http.MethodPost && r.URL.Path == "/_msearch":
+				_, _ = w.Write([]byte(`{"took":4,"responses":[{"took":1,"hits":{"total":{"value":1,"relation":"eq"},"hits":[{"_source":{"id":"1","title":"a"}}]}},{"status":404,"error":{"type":"index_not_found_exception","reason":"no such index [books]"}}]}`))
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+		defer closeFn()
+
+		idx := client.Index("articles")
+		docs := []map[string]any{{"id": "1"}, {"id": "2"}, {"id": "3"}}
+		res, err := idx.AddDocumentsInBatches(docs, "id", 2)
+		require.NoError(t, err)
+		assert.True(t, res.Errors)
+		assert.Equal(t, 3, res.Took)
+		failed := res.FailedItems()
+		require.Len(t, failed, 1)
+		assert.Equal(t, "index", failed[0].Action)
+		assert.Equal(t, "3", failed[0].ID)
+
+		delRes, err := idx.DeleteDocuments([]string{"1"})
+		require.NoError(t, err)
+		assert.Equal(t, 0, delRes.FailedCount())
+
+		type article struct {
+			ID    string `json:"id"`
+			Title string `json:"title"`
+		}
+		var got []article
+		require.NoError(t, idx.MGet([]string{"1", "missing"}, &got))
+		assert.Equal(t, []article{{ID: "1", Title: "hello"}}, got)
+
+		updRes, err := idx.UpdateByQuery(Query{"query": map[string]any{"match_all": map[string]any{}}})
+		require.NoError(t, err)
+		_ = updRes.Body.Close()
+
+		require.NoError(t, idx.PutMapping(map[string]any{"properties": map[string]any{"title": map[string]any{"type": "text"}}}))
+		mp, err := idx.GetMapping()
+		require.NoError(t, err)
+		assert.Contains(t, mp, "articles")
+
+		health, err := client.ClusterHealth()
+		require.NoError(t, err)
+		assert.Equal(t, "green", health.Status)
+		assert.Equal(t, 3, health.NumberOfNodes)
+
+		typed, err := SearchAs[article](idx, NewBuilder().SetQuery("go"))
+		require.NoError(t, err)
+		assert.Equal(t, []article{{ID: "1", Title: "go"}}, typed.Hits)
+		assert.Equal(t, int64(1), typed.Total.Value)
+
+		ms, err := client.MultiSearch(NewMultiSearchBuilder().
+			AddQuery("articles", NewBuilder().SetQuery("a")).
+			AddQuery("books", nil))
+		require.NoError(t, err)
+		require.Len(t, ms.Responses, 2)
+		assert.False(t, ms.Responses[0].HasError())
+		assert.True(t, ms.Responses[1].HasError())
+		assert.Equal(t, 404, ms.Responses[1].Status)
+		assert.Contains(t, string(ms.Responses[1].Error), "index_not_found_exception")
 	})
 }
 

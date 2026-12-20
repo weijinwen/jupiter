@@ -97,24 +97,30 @@ func (q Query) Reader() (io.Reader, error) {
 
 // Builder 用于构建 Elasticsearch 查询 DSL
 type Builder struct {
-	must      []map[string]any
-	filter    []map[string]any
-	should    []map[string]any
-	mustNot   []map[string]any
-	sort      []map[string]any
-	source    []string
-	highlight map[string]any
-	aggs      map[string]any
-	script    []map[string]any
-	from      *int
-	size      *int
-	minScore  *float64
-	trackHits any
-	timeout   string
+	must           []map[string]any
+	filter         []map[string]any
+	should         []map[string]any
+	mustNot        []map[string]any
+	sort           []map[string]any
+	source         []string
+	sourceExcludes []string
+	highlight      map[string]any
+	aggs           map[string]any
+	script         map[string]any
+	from           *int
+	size           *int
+	minScore       *float64
+	minShouldMatch any
+	searchAfter    []any
+	collapse       string
+	knn            map[string]any
+	trackHits      any
+	timeout        string
 
 	filterGroups map[string][]FilterCondition
 	validators   map[string]func(any) error
 	transformers map[string]func(any) any
+	errs         []error
 }
 
 // NewBuilder 创建新的 Builder 实例，默认返回前 20 条
@@ -124,6 +130,7 @@ func NewBuilder() *Builder {
 		size:         &size,
 		highlight:    make(map[string]any),
 		aggs:         make(map[string]any),
+		script:       make(map[string]any),
 		filterGroups: make(map[string][]FilterCondition),
 		validators:   make(map[string]func(any) error),
 		transformers: make(map[string]func(any) any),
@@ -185,12 +192,202 @@ func (b *Builder) TrackTotalHits(v any) *Builder {
 	return b
 }
 
+// SetSearchAfter 设置深度分页游标。
+func (b *Builder) SetSearchAfter(values ...any) *Builder {
+	b.searchAfter = values
+	return b
+}
+
+// SetCollapse 设置字段折叠（去重）。
+func (b *Builder) SetCollapse(field string) *Builder {
+	b.collapse = field
+	return b
+}
+
+// AddMatch 添加 match 全文匹配子句到 must。
+func (b *Builder) AddMatch(field string, query any) *Builder {
+	b.must = append(b.must, map[string]any{"match": map[string]any{field: query}})
+	return b
+}
+
+// AddTerm 添加 term 精确匹配子句到 filter。
+func (b *Builder) AddTerm(field string, value any) *Builder {
+	b.filter = append(b.filter, map[string]any{"term": map[string]any{field: value}})
+	return b
+}
+
+// AddPrefix 添加 prefix 前缀匹配子句到 filter。
+func (b *Builder) AddPrefix(field, value string) *Builder {
+	b.filter = append(b.filter, map[string]any{"prefix": map[string]any{field: value}})
+	return b
+}
+
+// AddWildcard 添加 wildcard 通配符子句到 filter。
+func (b *Builder) AddWildcard(field, value string) *Builder {
+	b.filter = append(b.filter, map[string]any{"wildcard": map[string]any{field: value}})
+	return b
+}
+
+// AddRange 添加数值/字符串范围过滤子句（nil 边界会被跳过）。
+func (b *Builder) AddRange(field string, gte, lte any) *Builder {
+	rng := make(map[string]any, 2)
+	if gte != nil {
+		rng["gte"] = gte
+	}
+	if lte != nil {
+		rng["lte"] = lte
+	}
+	if len(rng) == 0 {
+		return b
+	}
+	b.filter = append(b.filter, map[string]any{"range": map[string]any{field: rng}})
+	return b
+}
+
+// AddGeoBoundingBox 添加矩形地理围栏过滤条件。
+func (b *Builder) AddGeoBoundingBox(field string, topLeft, bottomRight GeoPoint) *Builder {
+	if strings.TrimSpace(field) == "" {
+		b.errs = append(b.errs, fmt.Errorf("%w: geo bounding box field is empty", ErrInvalidQuery))
+		return b
+	}
+	b.filter = append(b.filter, map[string]any{
+		"geo_bounding_box": map[string]any{
+			field: map[string]any{
+				"top_left":     map[string]any{"lat": topLeft.Lat, "lon": topLeft.Lng},
+				"bottom_right": map[string]any{"lat": bottomRight.Lat, "lon": bottomRight.Lng},
+			},
+		},
+	})
+	return b
+}
+
+// AddShould 追加 should 子句。
+func (b *Builder) AddShould(clauses ...map[string]any) *Builder {
+	for _, c := range clauses {
+		if len(c) > 0 {
+			b.should = append(b.should, c)
+		}
+	}
+	return b
+}
+
+// SetMinimumShouldMatch 设置 bool.minimum_should_match。
+func (b *Builder) SetMinimumShouldMatch(v any) *Builder {
+	b.minShouldMatch = v
+	return b
+}
+
+// AddMust 追加原生 must 子句。
+func (b *Builder) AddMust(clause map[string]any) *Builder {
+	if len(clause) > 0 {
+		b.must = append(b.must, clause)
+	}
+	return b
+}
+
+// AddFilterClause 追加原生 filter 子句。
+func (b *Builder) AddFilterClause(clause map[string]any) *Builder {
+	if len(clause) > 0 {
+		b.filter = append(b.filter, clause)
+	}
+	return b
+}
+
+// AddMustNot 追加原生 must_not 子句。
+func (b *Builder) AddMustNot(clause map[string]any) *Builder {
+	if len(clause) > 0 {
+		b.mustNot = append(b.mustNot, clause)
+	}
+	return b
+}
+
+// AddNestedFilter 添加 nested 嵌套对象过滤子句。
+func (b *Builder) AddNestedFilter(path string, fn func(*Builder)) *Builder {
+	if strings.TrimSpace(path) == "" {
+		b.errs = append(b.errs, fmt.Errorf("%w: nested filter path is empty", ErrInvalidQuery))
+		return b
+	}
+	if fn == nil {
+		return b
+	}
+	sub := NewBuilder()
+	fn(sub)
+	b.errs = append(b.errs, sub.errs...)
+	b.filter = append(b.filter, map[string]any{
+		"nested": map[string]any{
+			"path":  path,
+			"query": sub.buildQuery(),
+		},
+	})
+	return b
+}
+
+// SetSourceFilter 同时设置 _source.includes 与 _source.excludes。
+func (b *Builder) SetSourceFilter(includes, excludes []string) *Builder {
+	b.source = includes
+	b.sourceExcludes = excludes
+	return b
+}
+
+// AddDateHistogramAgg 添加日期直方图聚合。
+func (b *Builder) AddDateHistogramAgg(name, field, calendarInterval string) *Builder {
+	if b.aggs == nil {
+		b.aggs = make(map[string]any)
+	}
+	b.aggs[name] = map[string]any{
+		"date_histogram": map[string]any{
+			"field":             field,
+			"calendar_interval": calendarInterval,
+		},
+	}
+	return b
+}
+
+// AddStatsAgg 添加 stats 统计聚合。
+func (b *Builder) AddStatsAgg(name, field string) *Builder {
+	if b.aggs == nil {
+		b.aggs = make(map[string]any)
+	}
+	b.aggs[name] = map[string]any{"stats": map[string]any{"field": field}}
+	return b
+}
+
+// AddCardinalityAgg 添加 cardinality 去重计数聚合。
+func (b *Builder) AddCardinalityAgg(name, field string) *Builder {
+	if b.aggs == nil {
+		b.aggs = make(map[string]any)
+	}
+	b.aggs[name] = map[string]any{"cardinality": map[string]any{"field": field}}
+	return b
+}
+
+// SetKNN 设置 ES 8.x 向量近邻检索参数。
+func (b *Builder) SetKNN(field string, vector []float32, k, numCandidates int) *Builder {
+	if strings.TrimSpace(field) == "" || len(vector) == 0 {
+		b.errs = append(b.errs, fmt.Errorf("%w: knn requires non-empty field and vector", ErrInvalidQuery))
+		return b
+	}
+	knn := map[string]any{
+		"field":        field,
+		"query_vector": vector,
+	}
+	if k > 0 {
+		knn["k"] = k
+	}
+	if numCandidates > 0 {
+		knn["num_candidates"] = numCandidates
+	}
+	b.knn = knn
+	return b
+}
+
 // AddFilter 添加单个过滤条件，多个条件之间为 AND 关系。
 // 支持的 operator：=、!=、>、>=、<、<=、IN、NOT IN、EXISTS、NOT EXISTS、CONTAINS、NOT CONTAINS。
 func (b *Builder) AddFilter(field string, operator string, value any) *Builder {
 	clause, err := formatFilter(Filter{Field: field, Operator: operator, Value: value})
 	if err != nil {
 		xlog.Jupiter().Warn("invalid filter", xlog.FieldErr(err), xlog.String("field", field), xlog.String("operator", operator))
+		b.errs = append(b.errs, err)
 		return b
 	}
 
@@ -207,33 +404,49 @@ func (b *Builder) AddFilter(field string, operator string, value any) *Builder {
 	return b
 }
 
-// AddFilterCondition 添加组合过滤条件，Operator 为 "OR" 时整组进入 should
+// AddFilterCondition 添加组合过滤条件，Operator 为 "OR" 时整组进入 should，保留否定语义。
 func (b *Builder) AddFilterCondition(condition FilterCondition) *Builder {
 	if len(condition.Filters) == 0 {
 		return b
 	}
 
-	group := make([]map[string]any, 0, len(condition.Filters))
+	clauses := make([]*clause, 0, len(condition.Filters))
 	for _, f := range condition.Filters {
-		clause, err := formatFilter(f)
+		c, err := formatFilter(f)
 		if err != nil {
 			xlog.Jupiter().Warn("invalid filter", xlog.FieldErr(err), xlog.String("field", f.Field), xlog.String("operator", f.Operator))
+			b.errs = append(b.errs, err)
 			continue
 		}
-		if clause == nil {
+		if c == nil {
 			continue
 		}
-		group = append(group, clause.body)
+		clauses = append(clauses, c)
 	}
 
-	if len(group) == 0 {
+	if len(clauses) == 0 {
 		return b
 	}
 
-	// 单个条件直接平铺，避免无意义的 bool 嵌套
-	if len(group) == 1 {
-		b.filter = append(b.filter, group[0])
+	// 单个条件直接平铺，保留 must_not 语义
+	if len(clauses) == 1 {
+		if clauses[0].kind == clauseMustNot {
+			b.mustNot = append(b.mustNot, clauses[0].body)
+		} else {
+			b.filter = append(b.filter, clauses[0].body)
+		}
 		return b
+	}
+
+	group := make([]map[string]any, 0, len(clauses))
+	for _, c := range clauses {
+		if c.kind == clauseMustNot {
+			group = append(group, map[string]any{
+				"bool": map[string]any{"must_not": []map[string]any{c.body}},
+			})
+			continue
+		}
+		group = append(group, c.body)
 	}
 
 	key := "must"
@@ -270,6 +483,10 @@ func (b *Builder) ApplyFilterGroup(groupName string) *Builder {
 
 // AddGeoFilter 添加地理位置过滤，映射为 geo_distance
 func (b *Builder) AddGeoFilter(geoFilter GeoFilter) *Builder {
+	if strings.TrimSpace(geoFilter.Field) == "" {
+		b.errs = append(b.errs, fmt.Errorf("%w: geo filter field is empty", ErrInvalidQuery))
+		return b
+	}
 	unit := geoFilter.Unit
 	if unit == "" {
 		unit = "m"
@@ -317,14 +534,27 @@ func (b *Builder) AddArrayFilter(arrayFilter ArrayFilter) *Builder {
 
 // AddFilterStruct 根据结构体的 filter tag 添加过滤条件
 func (b *Builder) AddFilterStruct(filterStruct any) *Builder {
-	filters, err := structToFilters(filterStruct, b)
+	filters, err := structToTaggedFilters(filterStruct, b)
 	if err != nil {
 		xlog.Jupiter().Warn("struct to filters failed", xlog.FieldErr(err))
+		b.errs = append(b.errs, err)
 		return b
 	}
 
-	for _, filter := range filters {
-		b.AddFilter(filter.Field, filter.Operator, filter.Value)
+	var groupOrder []string
+	grouped := make(map[string][]Filter)
+	for _, tf := range filters {
+		if tf.group != "" {
+			if _, ok := grouped[tf.group]; !ok {
+				groupOrder = append(groupOrder, tf.group)
+			}
+			grouped[tf.group] = append(grouped[tf.group], tf.Filter)
+			continue
+		}
+		b.AddFilter(tf.Field, tf.Operator, tf.Value)
+	}
+	for _, group := range groupOrder {
+		b.AddFilterGroup(group, FilterCondition{Filters: grouped[group], Operator: "AND"})
 	}
 	return b
 }
@@ -334,6 +564,7 @@ func (b *Builder) AddFilterStructWithGroup(groupName string, filterStruct any) *
 	filters, err := structToFilters(filterStruct, b)
 	if err != nil {
 		xlog.Jupiter().Warn("struct to filters failed", xlog.FieldErr(err))
+		b.errs = append(b.errs, err)
 		return b
 	}
 
@@ -346,12 +577,18 @@ func (b *Builder) AddFilterStructWithGroup(groupName string, filterStruct any) *
 
 // RegisterValidator 注册自定义验证器
 func (b *Builder) RegisterValidator(field string, validator func(any) error) *Builder {
+	if b.validators == nil {
+		b.validators = make(map[string]func(any) error)
+	}
 	b.validators[field] = validator
 	return b
 }
 
 // RegisterTransformer 注册自定义转换器
 func (b *Builder) RegisterTransformer(field string, transformer func(any) any) *Builder {
+	if b.transformers == nil {
+		b.transformers = make(map[string]func(any) any)
+	}
 	b.transformers[field] = transformer
 	return b
 }
@@ -376,9 +613,10 @@ func (b *Builder) AddSortWithMode(field string, ascending bool, mode string) *Bu
 	return b
 }
 
-// SetSource 设置返回字段，会覆盖已有配置
+// SetSource 设置返回字段，会覆盖已有配置（同时清空 excludes）
 func (b *Builder) SetSource(fields ...string) *Builder {
 	b.source = fields
+	b.sourceExcludes = nil
 	return b
 }
 
@@ -390,6 +628,9 @@ func (b *Builder) AddSource(fields ...string) *Builder {
 
 // AddHighlight 添加高亮字段
 func (b *Builder) AddHighlight(fields ...string) *Builder {
+	if b.highlight == nil {
+		b.highlight = make(map[string]any)
+	}
 	existing, _ := b.highlight["fields"].(map[string]any)
 	if existing == nil {
 		existing = make(map[string]any)
@@ -403,24 +644,36 @@ func (b *Builder) AddHighlight(fields ...string) *Builder {
 
 // HighlightPreTag 设置高亮标签前缀
 func (b *Builder) HighlightPreTag(preTag string) *Builder {
+	if b.highlight == nil {
+		b.highlight = make(map[string]any)
+	}
 	b.highlight["pre_tags"] = []string{preTag}
 	return b
 }
 
 // HighlightPostTag 设置高亮标签后缀
 func (b *Builder) HighlightPostTag(postTag string) *Builder {
+	if b.highlight == nil {
+		b.highlight = make(map[string]any)
+	}
 	b.highlight["post_tags"] = []string{postTag}
 	return b
 }
 
 // AddScriptField 添加脚本字段
 func (b *Builder) AddScriptField(name string, script map[string]any) *Builder {
-	b.script = append(b.script, map[string]any{name: map[string]any{"script": script}})
+	if b.script == nil {
+		b.script = make(map[string]any)
+	}
+	b.script[name] = map[string]any{"script": script}
 	return b
 }
 
 // AddTermsAgg 添加 terms 聚合
 func (b *Builder) AddTermsAgg(name string, field string, size int) *Builder {
+	if b.aggs == nil {
+		b.aggs = make(map[string]any)
+	}
 	terms := map[string]any{"field": field}
 	if size > 0 {
 		terms["size"] = size
@@ -431,6 +684,9 @@ func (b *Builder) AddTermsAgg(name string, field string, size int) *Builder {
 
 // AddAggregation 添加自定义聚合
 func (b *Builder) AddAggregation(name string, agg map[string]any) *Builder {
+	if b.aggs == nil {
+		b.aggs = make(map[string]any)
+	}
 	b.aggs[name] = agg
 	return b
 }
@@ -446,6 +702,9 @@ func (b *Builder) buildQuery() map[string]any {
 	}
 	if len(b.should) > 0 {
 		boolQuery["should"] = b.should
+		if b.minShouldMatch != nil {
+			boolQuery["minimum_should_match"] = b.minShouldMatch
+		}
 	}
 	if len(b.mustNot) > 0 {
 		boolQuery["must_not"] = b.mustNot
@@ -457,9 +716,26 @@ func (b *Builder) buildQuery() map[string]any {
 	return map[string]any{"bool": boolQuery}
 }
 
+// Err 返回构建过程中收集到的所有错误。
+func (b *Builder) Err() error {
+	return errors.Join(b.errs...)
+}
+
+// BuildE 构建最终查询体并返回构建过程中收集的错误。
+func (b *Builder) BuildE() (Query, error) {
+	return b.Build(), b.Err()
+}
+
+func (b *Builder) hasBoolClauses() bool {
+	return len(b.must) > 0 || len(b.filter) > 0 || len(b.should) > 0 || len(b.mustNot) > 0
+}
+
 // Build 构建最终的查询体
 func (b *Builder) Build() Query {
-	body := map[string]any{"query": b.buildQuery()}
+	body := make(map[string]any)
+	if len(b.knn) == 0 || b.hasBoolClauses() {
+		body["query"] = b.buildQuery()
+	}
 
 	if b.from != nil {
 		body["from"] = *b.from
@@ -479,8 +755,23 @@ func (b *Builder) Build() Query {
 	if len(b.sort) > 0 {
 		body["sort"] = b.sort
 	}
-	if len(b.source) > 0 {
+	if len(b.sourceExcludes) > 0 {
+		src := map[string]any{"excludes": b.sourceExcludes}
+		if len(b.source) > 0 {
+			src["includes"] = b.source
+		}
+		body["_source"] = src
+	} else if len(b.source) > 0 {
 		body["_source"] = b.source
+	}
+	if len(b.searchAfter) > 0 {
+		body["search_after"] = b.searchAfter
+	}
+	if b.collapse != "" {
+		body["collapse"] = map[string]any{"field": b.collapse}
+	}
+	if len(b.knn) > 0 {
+		body["knn"] = b.knn
 	}
 	if len(b.highlight) > 0 {
 		body["highlight"] = b.highlight
@@ -587,16 +878,45 @@ func toAnySlice(v any) []any {
 		}
 		return result
 	default:
-		// 单值自动包装成数组，避免调用方重复处理
+		// 单值自动包装成数组；任意切片/数组类型展平为 []any 避免产生二维数组
 		if v == nil {
 			return nil
+		}
+		rv := reflect.ValueOf(v)
+		if rv.Kind() == reflect.Slice || rv.Kind() == reflect.Array {
+			result := make([]any, rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				result[i] = rv.Index(i).Interface()
+			}
+			return result
 		}
 		return []any{v}
 	}
 }
 
+type taggedFilter struct {
+	Filter
+	group string
+}
+
 // structToFilters 将结构体转换为过滤条件
 func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
+	tagged, err := structToTaggedFilters(filterStruct, builder)
+	if err != nil {
+		return nil, err
+	}
+	filters := make([]Filter, len(tagged))
+	for i, tf := range tagged {
+		filters[i] = tf.Filter
+	}
+	return filters, nil
+}
+
+func structToTaggedFilters(filterStruct any, builder *Builder) ([]taggedFilter, error) {
+	if filterStruct == nil {
+		return nil, errors.New("input must be a struct")
+	}
+
 	val := reflect.ValueOf(filterStruct)
 	if val.Kind() == reflect.Ptr {
 		if val.IsNil() {
@@ -610,7 +930,28 @@ func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
 	}
 
 	typ := val.Type()
-	var filters []Filter
+
+	// 先收集当前层所有非零导出字段，用于校验 deps=
+	present := make(map[string]bool)
+	for i := 0; i < val.NumField(); i++ {
+		field := typ.Field(i)
+		if field.PkgPath != "" {
+			continue
+		}
+		fv := val.Field(i)
+		if isZeroOrEmpty(fv) {
+			continue
+		}
+		present[field.Name] = true
+		if tag := field.Tag.Get("filter"); tag != "" && tag != "-" {
+			ft := parseFilterTag(tag)
+			if ft.Field != "" {
+				present[ft.Field] = true
+			}
+		}
+	}
+
+	var filters []taggedFilter
 
 	for i := 0; i < val.NumField(); i++ {
 		field := typ.Field(i)
@@ -638,10 +979,18 @@ func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
 			if filterTag.IgnoreZero || !strings.Contains(tag, "ignorezero=false") {
 				continue
 			}
+		} else {
+			for _, dep := range filterTag.Deps {
+				dep = strings.TrimSpace(dep)
+				if dep != "" && !present[dep] {
+					return nil, fmt.Errorf("filter field %q depends on %q", filterTag.Field, dep)
+				}
+			}
 		}
 
-		if filterTag.Nested && fieldValue.Kind() == reflect.Struct {
-			nestedFilters, err := structToFilters(fieldValue.Interface(), builder)
+		// 支持嵌套结构体值与非 nil 指针
+		if filterTag.Nested && (fieldValue.Kind() == reflect.Struct || (fieldValue.Kind() == reflect.Ptr && !fieldValue.IsNil() && fieldValue.Elem().Kind() == reflect.Struct)) {
+			nestedFilters, err := structToTaggedFilters(fieldValue.Interface(), builder)
 			if err != nil {
 				return nil, fmt.Errorf("error processing nested struct field %s: %w", field.Name, err)
 			}
@@ -649,29 +998,51 @@ func structToFilters(filterStruct any, builder *Builder) ([]Filter, error) {
 			continue
 		}
 
+		valAny := fieldValue.Interface()
+
 		if builder != nil && builder.transformers != nil {
-			if transformer, exists := builder.transformers[filterTag.Field]; exists {
-				fieldValue = reflect.ValueOf(transformer(fieldValue.Interface()))
+			var transformer func(any) any
+			var exists bool
+			if filterTag.Transform != "" {
+				transformer, exists = builder.transformers[filterTag.Transform]
+			}
+			if !exists {
+				transformer, exists = builder.transformers[filterTag.Field]
+			}
+			if exists {
+				valAny = transformer(valAny)
 			}
 		}
 
 		if builder != nil && builder.validators != nil {
-			if validator, exists := builder.validators[filterTag.Field]; exists {
-				if err := validator(fieldValue.Interface()); err != nil {
+			var validator func(any) error
+			var exists bool
+			if filterTag.Validate != "" {
+				validator, exists = builder.validators[filterTag.Validate]
+			}
+			if !exists {
+				validator, exists = builder.validators[filterTag.Field]
+			}
+			if exists {
+				if err := validator(valAny); err != nil {
 					return nil, fmt.Errorf("validation failed for field %s: %w", filterTag.Field, err)
 				}
 			}
 		}
 
-		if filterTag.DateFormat != "" && fieldValue.Type() == reflect.TypeOf(time.Time{}) {
-			dateValue := fieldValue.Interface().(time.Time)
-			fieldValue = reflect.ValueOf(dateValue.Format(filterTag.DateFormat))
+		if filterTag.DateFormat != "" {
+			if dateValue, ok := valAny.(time.Time); ok {
+				valAny = dateValue.Format(filterTag.DateFormat)
+			}
 		}
 
-		filters = append(filters, Filter{
-			Field:    filterTag.Field,
-			Operator: filterTag.Operator,
-			Value:    fieldValue.Interface(),
+		filters = append(filters, taggedFilter{
+			Filter: Filter{
+				Field:    filterTag.Field,
+				Operator: filterTag.Operator,
+				Value:    valAny,
+			},
+			group: filterTag.Group,
 		})
 	}
 
@@ -716,6 +1087,9 @@ func parseFilterTag(tag string) FilterTag {
 
 // isZeroOrEmpty 检查值是否为零值或空值
 func isZeroOrEmpty(val reflect.Value) bool {
+	if !val.IsValid() {
+		return true
+	}
 	if reflect.DeepEqual(val.Interface(), reflect.Zero(val.Type()).Interface()) {
 		return true
 	}

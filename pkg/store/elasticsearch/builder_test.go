@@ -15,6 +15,7 @@
 package elasticsearch
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"testing"
@@ -419,4 +420,202 @@ func TestQueryReader(t *testing.T) {
 	var out map[string]any
 	require.NoError(t, json.NewDecoder(reader).Decode(&out))
 	assert.Contains(t, out, "query")
+}
+
+func TestBatch1Fixes_Builder(t *testing.T) {
+	t.Run("AddFilterCondition 保留否定语义", func(t *testing.T) {
+		body := toJSON(t, NewBuilder().AddFilterCondition(FilterCondition{
+			Operator: "AND",
+			Filters:  []Filter{{Field: "status", Operator: "!=", Value: "deleted"}},
+		}).Build())
+		mustNot := body["query"].(map[string]any)["bool"].(map[string]any)["must_not"].([]any)
+		assert.Equal(t, map[string]any{"term": map[string]any{"status": "deleted"}}, mustNot[0])
+
+		body = toJSON(t, NewBuilder().AddFilterCondition(FilterCondition{
+			Operator: "OR",
+			Filters: []Filter{
+				{Field: "status", Operator: "=", Value: "active"},
+				{Field: "tag", Operator: "NOT EXISTS"},
+			},
+		}).Build())
+		filter := body["query"].(map[string]any)["bool"].(map[string]any)["filter"].([]any)
+		should := filter[0].(map[string]any)["bool"].(map[string]any)["should"].([]any)
+		assert.Len(t, should, 2)
+		assert.Contains(t, should[1].(map[string]any)["bool"], "must_not")
+	})
+
+	t.Run("AddScriptField 生成对象", func(t *testing.T) {
+		body := toJSON(t, NewBuilder().
+			AddScriptField("double_price", map[string]any{"source": "doc['price'].value * 2"}).
+			AddScriptField("label", map[string]any{"source": "'ok'"}).
+			Build())
+		sf, ok := body["script_fields"].(map[string]any)
+		require.True(t, ok, "script_fields 必须是 JSON Object")
+		assert.Contains(t, sf, "double_price")
+		assert.Contains(t, sf, "label")
+	})
+
+	t.Run("toAnySlice 展平任意切片", func(t *testing.T) {
+		assert.Equal(t, []any{int32(1), int32(2)}, toAnySlice([]int32{1, 2}))
+		assert.Equal(t, []any{uint64(10), uint64(20)}, toAnySlice([]uint64{10, 20}))
+		assert.Equal(t, []any{float32(1.5)}, toAnySlice([]float32{1.5}))
+		assert.Equal(t, []any{"single"}, toAnySlice("single"))
+	})
+
+	t.Run("structToFilters 边界与标签", func(t *testing.T) {
+		_, err := structToFilters(nil, nil)
+		assert.Error(t, err)
+
+		type inner struct {
+			City string `filter:"city"`
+		}
+		type sample struct {
+			Status string `filter:"status,group=basic,transform=toNil,validate=ok"`
+			Code   string `filter:"code,deps=status"`
+			Place  *inner `filter:"place,nested"`
+			Empty  *inner `filter:"empty,nested"`
+		}
+		_, err = structToFilters(sample{Code: "x"}, nil)
+		assert.Error(t, err)
+
+		b := NewBuilder().
+			RegisterTransformer("toNil", func(any) any { return nil }).
+			RegisterValidator("ok", func(any) error { return nil })
+		b.AddFilterStruct(sample{Status: "active", Code: "c1", Place: &inner{City: "BJ"}})
+		q, err := b.BuildE()
+		require.NoError(t, err)
+		body := toJSON(t, q)
+		filter := body["query"].(map[string]any)["bool"].(map[string]any)["filter"].([]any)
+		assert.Len(t, filter, 2)
+
+		b.ApplyFilterGroup("basic")
+		q, err = b.BuildE()
+		require.NoError(t, err)
+		body = toJSON(t, q)
+		filter = body["query"].(map[string]any)["bool"].(map[string]any)["filter"].([]any)
+		assert.Len(t, filter, 3)
+	})
+
+	t.Run("BuildE 收集错误", func(t *testing.T) {
+		_, err := NewBuilder().
+			AddFilter("status", "LIKE", "x").
+			AddGeoFilter(GeoFilter{Point: GeoPoint{Lat: 1, Lng: 2}, Radius: 100}).
+			BuildE()
+		assert.ErrorIs(t, err, ErrInvalidQuery)
+	})
+}
+
+func TestBatch2Features_BuilderAndMultiSearch(t *testing.T) {
+	q, err := NewBuilder().
+		AddMatch("title", "go").
+		AddTerm("status", "published").
+		AddPrefix("slug", "jupiter-").
+		AddWildcard("tag", "es*").
+		AddRange("score", 10, 100).
+		AddGeoBoundingBox("location", GeoPoint{Lat: 40, Lng: -74}, GeoPoint{Lat: 39, Lng: -73}).
+		AddShould(map[string]any{"term": map[string]any{"hot": true}}).
+		SetMinimumShouldMatch(1).
+		AddMust(map[string]any{"term": map[string]any{"lang": "zh"}}).
+		AddFilterClause(map[string]any{"term": map[string]any{"visible": true}}).
+		AddMustNot(map[string]any{"term": map[string]any{"archived": true}}).
+		AddNestedFilter("comments", func(sub *Builder) {
+			sub.AddFilter("author", "=", "alice")
+		}).
+		SetSourceFilter([]string{"id", "title"}, []string{"raw"}).
+		SetSearchAfter(1700000000, "doc-1").
+		SetCollapse("group_id").
+		AddDateHistogramAgg("by_day", "created_at", "day").
+		AddStatsAgg("price_stats", "price").
+		AddCardinalityAgg("uv", "user_id").
+		SetKNN("embedding", []float32{0.1, 0.2}, 10, 50).
+		BuildE()
+	require.NoError(t, err)
+
+	body := toJSON(t, q)
+	assert.Equal(t, []any{float64(1700000000), "doc-1"}, body["search_after"])
+	assert.Equal(t, map[string]any{"field": "group_id"}, body["collapse"])
+	assert.Equal(t, map[string]any{
+		"includes": []any{"id", "title"},
+		"excludes": []any{"raw"},
+	}, body["_source"])
+	assert.Contains(t, body, "knn")
+
+	boolQ := body["query"].(map[string]any)["bool"].(map[string]any)
+	assert.Equal(t, float64(1), boolQ["minimum_should_match"])
+	assert.Len(t, boolQ["must"], 2)
+	assert.Len(t, boolQ["should"], 1)
+	assert.Len(t, boolQ["must_not"], 1)
+	assert.Len(t, boolQ["filter"], 7)
+
+	aggs := body["aggs"].(map[string]any)
+	assert.Contains(t, aggs, "by_day")
+	assert.Contains(t, aggs, "price_stats")
+	assert.Contains(t, aggs, "uv")
+
+	ndjson, err := NewMultiSearchBuilder().
+		AddQuery("articles", NewBuilder().SetQuery("go")).
+		AddQuery("", nil).
+		BuildNDJSON()
+	require.NoError(t, err)
+	assert.Contains(t, string(ndjson), `{"index":"articles"}`)
+	assert.Contains(t, string(ndjson), "{}\n{}\n")
+
+	_, err = NewMultiSearchBuilder().
+		AddQuery("articles", NewBuilder().AddFilter("a", "BAD", 1)).
+		BuildNDJSON()
+	assert.ErrorIs(t, err, ErrInvalidQuery)
+}
+
+func TestAuditFixes_Round2BuilderAndMSearch(t *testing.T) {
+	t.Run("纯 KNN 不强塞 match_all，带条件时共存，非法参数记录错误", func(t *testing.T) {
+		q, err := NewBuilder().SetKNN("vec", []float32{0.1, 0.2}, 5, 20).BuildE()
+		require.NoError(t, err)
+		body := toJSON(t, q)
+		assert.Contains(t, body, "knn")
+		assert.NotContains(t, body, "query")
+
+		q, err = NewBuilder().AddTerm("status", "ok").SetKNN("vec", []float32{0.1, 0.2}, 5, 20).BuildE()
+		require.NoError(t, err)
+		body = toJSON(t, q)
+		assert.Contains(t, body, "knn")
+		assert.Contains(t, body, "query")
+
+		_, err = NewBuilder().SetKNN("", []float32{0.1}, 5, 20).BuildE()
+		assert.ErrorIs(t, err, ErrInvalidQuery)
+		_, err = NewBuilder().SetKNN("vec", nil, 5, 20).BuildE()
+		assert.ErrorIs(t, err, ErrInvalidQuery)
+	})
+
+	t.Run("零值 Builder 调用 map 方法不 panic", func(t *testing.T) {
+		assert.NotPanics(t, func() {
+			var b Builder
+			b.AddHighlight("title").
+				HighlightPreTag("<em>").
+				HighlightPostTag("</em>").
+				AddTermsAgg("t", "tag", 10).
+				AddAggregation("c", map[string]any{"avg": map[string]any{"field": "price"}}).
+				AddDateHistogramAgg("d", "created_at", "day").
+				AddStatsAgg("s", "price").
+				AddCardinalityAgg("u", "user_id").
+				RegisterValidator("f", func(any) error { return nil }).
+				RegisterTransformer("f", func(v any) any { return v })
+		})
+	})
+
+	t.Run("SetSource 清空 sourceExcludes", func(t *testing.T) {
+		q := NewBuilder().SetSourceFilter([]string{"a"}, []string{"secret"}).SetSource("id").Build()
+		body := toJSON(t, q)
+		assert.Equal(t, []any{"id"}, body["_source"])
+	})
+
+	t.Run("MultiSearch 值类型 Builder 错误传播与 NDJSON 压缩", func(t *testing.T) {
+		valBuilder := *NewBuilder().AddFilter("a", "BAD", 1)
+		_, err := NewMultiSearchBuilder().AddQuery("articles", valBuilder).BuildNDJSON()
+		assert.ErrorIs(t, err, ErrInvalidQuery)
+
+		pretty := "{\n  \"query\": {\n    \"match_all\": {}\n  }\n}"
+		ndjson, err := NewMultiSearchBuilder().AddQuery("articles", bytes.NewBufferString(pretty)).BuildNDJSON()
+		require.NoError(t, err)
+		assert.Equal(t, "{\"index\":\"articles\"}\n{\"query\":{\"match_all\":{}}}\n", string(ndjson))
+	})
 }

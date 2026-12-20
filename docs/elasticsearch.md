@@ -36,6 +36,14 @@ caCertFile = ""
 
 # 建连超时时间（传给 net.Dialer.Timeout，不是请求总超时）
 timeout = "3000ms"
+# 单次请求总超时时间，0 表示不限制（默认 0）
+requestTimeout = "0s"
+# 是否启用请求体 gzip 压缩，默认 false
+compressRequestBody = false
+# 是否跳过 TLS 证书校验，默认 false
+tlsInsecureSkipVerify = false
+# 构建客户端时是否执行 Ping 探活，默认 false
+healthCheckOnBuild = false
 # 保持连接时间
 keepAlive = "30s"
 # 最大空闲连接数
@@ -51,7 +59,7 @@ maxConnsPerHost = 100
 # 响应头超时时间
 responseHeaderTimeout = "30s"
 
-# 是否启用调试模式（当前字段未生效）
+# 是否启用调试模式（打印请求方法与路径，开发模式下默认也会输出）
 debug = false
 # 是否启用指标收集
 enableMetric = true
@@ -60,7 +68,7 @@ enableAccessLog = false
 # 慢查询阈值，0 表示不记录
 slowThreshold = "1s"
 
-# 创建连接失败时的处理方式（当前字段未生效）
+# 创建连接/健康检查失败时的处理方式（healthCheckOnBuild = true 且为 "panic" 时直接 panic）
 onDialError = "panic"
 # 重试次数
 retry = 2
@@ -102,6 +110,15 @@ config := elasticsearch.RawConfig("jupiter.es.custom")
 - **search**：搜索操作相关错误
 - **server**：服务器错误
 - **Unknown**：未知错误类型
+
+## 进阶能力
+
+- **全链路 Context**：`client.WithContext(ctx)` / `index.WithContext(ctx)` 返回绑定上下文的浅拷贝实例（并发安全，兼容既有无参写法）。
+- **批量与管理 API**：`AddDocumentsInBatches`、`UpdateDocumentsInBatches`、`DeleteDocuments`、`BulkResult.FailedItems()`、`MGet`、`UpdateByQuery`、`PutMapping` / `GetMapping`、`ClusterHealth`。
+- **泛型搜索解码**：`elasticsearch.SearchAs[T](idx, query)`、`elasticsearch.DecodeSources[T](hits)`（直接解码 `_source`，零二次 Marshal）。
+- **Builder 扩展**：`BuildE()` / `Err()`、`SetSearchAfter`、`SetCollapse`、`AddMatch` / `AddTerm` / `AddPrefix` / `AddWildcard` / `AddRange` / `AddGeoBoundingBox`、`AddShould` / `SetMinimumShouldMatch`、`AddMust` / `AddFilterClause` / `AddMustNot`、`AddNestedFilter`、`SetSourceFilter`、`AddDateHistogramAgg` / `AddStatsAgg` / `AddCardinalityAgg`、`SetKNN`。
+- **多查询 `_msearch`**：`client.MultiSearch(elasticsearch.NewMultiSearchBuilder().AddQuery("articles", b1).AddQuery("books", b2))`。
+- **SDK 扩展钩子**：`cfg.WithConfigHook(func(ec *elastic.Config) { ... })`。
 
 ## 快速开始
 
