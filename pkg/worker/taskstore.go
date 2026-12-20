@@ -58,6 +58,11 @@ const (
 
 // TaskLog 一次任务执行的日志记录
 type TaskLog struct {
+	Progress        int    `json:"progress" gorm:"column:progress"`
+	StopRequested   bool   `json:"stop_requested" gorm:"column:stop_requested"`
+	RetryOf         string `json:"retry_of,omitempty" gorm:"column:retry_of"`
+	RetryOfID       uint64 `json:"retry_of_id,omitempty" gorm:"column:retry_of_id"`
+	SessionID       string `json:"session_id,omitempty" gorm:"column:session_id"`
 	HeartbeatAt     int64  `json:"heartbeat_at" gorm:"column:heartbeat_at"`
 	RetryCount      int    `json:"retry_count" gorm:"column:retry_count"`
 	RunID           string `json:"run_id" gorm:"column:run_id"`
@@ -168,10 +173,11 @@ func (q LogQuery) normalize() LogQuery {
 // taskStore 任务日志与调度设置的 gorm 存储。
 // 通过 singleton 复用已初始化的数据源，避免 worker 反向依赖 pkg/store/gorm。
 type taskStore struct {
-	db         *gorm.DB
-	logTable   string
-	stateTable string
-	leaseTable string
+	db            *gorm.DB
+	logTable      string
+	stateTable    string
+	leaseTable    string
+	instanceTable string
 }
 
 // newTaskStore 按数据源名创建存储，并自动建表。
@@ -196,10 +202,11 @@ func openTaskStore(name, tablePrefix, mode string) (*taskStore, error) {
 		prefix = "m_"
 	}
 	store := &taskStore{
-		db:         db,
-		logTable:   prefix + "worker_task_logs",
-		stateTable: prefix + "worker_task_states",
-		leaseTable: prefix + "worker_task_leases",
+		db:            db,
+		logTable:      prefix + "worker_task_logs",
+		stateTable:    prefix + "worker_task_states",
+		leaseTable:    prefix + "worker_task_leases",
+		instanceTable: prefix + "worker_instances",
 	}
 	var err error
 	switch mode {
@@ -355,6 +362,11 @@ func (t *taskStore) migrate() error {
         task VARCHAR(128) PRIMARY KEY, owner_id VARCHAR(64) NOT NULL,
         expires_at BIGINT NOT NULL, last_slot BIGINT NOT NULL, last_start BIGINT NOT NULL
     )`, t.quote(t.leaseTable)))
+	stmts = append(stmts, fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
+		session_id VARCHAR(64) PRIMARY KEY, instance_id VARCHAR(128) NOT NULL,
+		hostname VARCHAR(128) NOT NULL, started_at BIGINT NOT NULL,
+		heartbeat_at BIGINT NOT NULL, stopped_at BIGINT NOT NULL DEFAULT 0
+	)`, t.quote(t.instanceTable)))
 	for _, stmt := range stmts {
 		if err := t.db.Exec(stmt).Error; err != nil {
 			return fmt.Errorf("create worker task table failed: %w", err)
@@ -372,6 +384,11 @@ func (t *taskStore) migrate() error {
 		{t.logTable, "output_truncated", "BOOLEAN"},
 		{t.logTable, "heartbeat_at", "BIGINT NOT NULL DEFAULT 0"},
 		{t.logTable, "retry_count", "INTEGER NOT NULL DEFAULT 0"},
+		{t.logTable, "progress", "INTEGER NOT NULL DEFAULT 0"},
+		{t.logTable, "stop_requested", "BOOLEAN NOT NULL DEFAULT FALSE"},
+		{t.logTable, "session_id", "VARCHAR(64)"},
+		{t.logTable, "retry_of", "VARCHAR(64)"},
+		{t.logTable, "retry_of_id", "BIGINT"},
 		{t.stateTable, "timeout_ns", "BIGINT"},
 		{t.stateTable, "spec", "TEXT"},
 		{t.stateTable, "concurrent", "BOOLEAN"},
@@ -385,15 +402,21 @@ func (t *taskStore) migrate() error {
 		}
 	}
 	// 旧表补齐心跳字段后再建索引，避免每次巡检扫描所有历史日志。
-	index := t.logTable + "_heartbeat_idx"
-	if dialect == "mysql" {
-		index = "idx_status_heartbeat"
-	}
 	migrator := t.db.Migrator()
-	if !migrator.HasIndex(t.logTable, index) {
-		stmt := fmt.Sprintf("CREATE INDEX %s ON %s (status, heartbeat_at)", t.quote(index), logTable)
-		if err := t.db.Exec(stmt).Error; err != nil && !migrator.HasIndex(t.logTable, index) {
-			return fmt.Errorf("create worker heartbeat index: %w", err)
+	for _, idx := range []struct{ suffix, mysql, columns string }{
+		{"_heartbeat_idx", "idx_status_heartbeat", "status, heartbeat_at"},
+		{"_run_id_idx", "idx_run_id", "run_id"},
+		{"_stop_idx", "idx_session_stop", "session_id, status, stop_requested"},
+	} {
+		index := t.logTable + idx.suffix
+		if dialect == "mysql" {
+			index = idx.mysql
+		}
+		if !migrator.HasIndex(t.logTable, index) {
+			stmt := fmt.Sprintf("CREATE INDEX %s ON %s (%s)", t.quote(index), logTable, idx.columns)
+			if err := t.db.Exec(stmt).Error; err != nil && !migrator.HasIndex(t.logTable, index) {
+				return fmt.Errorf("create worker index %s: %w", index, err)
+			}
 		}
 	}
 	return nil
@@ -448,13 +471,13 @@ func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64
 	}
 
 	if q.Summary {
-		query = query.Select("id, run_id, instance_id, hostname, task, status, trigger_type, start_at, end_at, heartbeat_at, retry_count, duration_ms, " + t.quote("error") + ", output_truncated, create_at")
+		query = query.Model(&TaskLog{}).Omit("output")
 	}
 	logs := make([]TaskLog, 0, q.PageSize)
 	err := query.Order("id DESC").
 		Offset((q.Page - 1) * q.PageSize).
 		Limit(q.PageSize).
-		Scan(&logs).Error
+		Find(&logs).Error
 	if err != nil {
 		return nil, 0, err
 	}

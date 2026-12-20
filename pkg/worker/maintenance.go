@@ -42,10 +42,10 @@ func (s *Scheduler) prepareStore(tasks map[string]TaskConfig, commands map[strin
 			merged := maps.Clone(tasks)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			err = store.syncTasks(ctx, merged, commands)
-			cancel()
 			if err == nil {
 				for _, task := range merged {
 					if task.Distributed && policy == "memory" {
+						cancel()
 						s.mu.Lock()
 						s.store = nil
 						s.mu.Unlock()
@@ -53,6 +53,10 @@ func (s *Scheduler) prepareStore(tasks map[string]TaskConfig, commands map[strin
 						return errors.New("distributed tasks require store and cannot fall back to memory")
 					}
 				}
+				err = s.registerInstance(ctx, store)
+			}
+			cancel()
+			if err == nil {
 				maps.Copy(tasks, merged)
 				return nil
 			}

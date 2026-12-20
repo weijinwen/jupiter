@@ -291,13 +291,14 @@ Governor 服务器通过 `governor.HandleFunc` 注册在自定义的 `governor.D
 - `/debug/stats`: 查看运行时统计信息（支持 pretty=true 格式化；结果缓存 1 秒）
 - `/metrics`: Prometheus 指标采集
 - `/routes`: 列出已注册的治理路由
+- `/worker/` 下的[任务管理端点](./worker.md#governor-管理端点)提供任务详情、实例心跳、运行列表、跨实例取消和实时日志、失败重试及执行统计。
 - `/modInfo`: 查看 Go 构建模块信息（支持 pretty=true 格式化）
 - `/debug/pprof/`、`/debug/pprof/cmdline`、`/debug/pprof/profile`、`/debug/pprof/symbol`、`/debug/pprof/trace`: pprof 性能分析
 - `/debug/redis/stats`: 查看 Redis 连接池统计（由 `pkg/client/redis` 包自动注册）
 
 #### 鉴权与安全
 
-敏感接口包括 `/configs`、`/debug/config`、`/debug/env`、`/metrics` 以及 `/debug/pprof/` 前缀下的所有路径，均经过鉴权中间件：
+鉴权中间件保护 `/configs`、`/debug/config`、`/debug/env`、`/metrics` 以及 `/debug/pprof/`、`/worker/` 前缀下的所有路径。
 
 - 配置了 `authToken`（或环境变量 `JUPITER_GOVERNOR_AUTH_TOKEN`）时，要求请求头 `Authorization: Bearer <token>`，校验失败返回 `401`。
 - 未配置 Token 时，仅允许来自本机回环地址（`127.0.0.1`/`::1`）的请求，否则返回 `403`。

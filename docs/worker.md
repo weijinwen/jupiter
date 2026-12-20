@@ -420,10 +420,32 @@ defer s.Stop()
 - `ResetTask(ctx, name) error` 恢复代码和 TOML 合并后的默认调度设置，包括启停、表达式、并行、超时、分布式和展示信息（`display_name`、`description`、`group`）。恢复可能重新启用已暂停的任务。
 - `Stats(ctx, task, start, end) ([]TaskStats, error)` 按任务名和开始时间查询统计。空任务名查询全部，时间传 0 表示不限制。
 - `RunOnce(name string) error` 异步触发授权任务。`RunOnceID(name string) (string, error)` 还会返回本次执行的标识。
-- `StopRun(runID string) error` 取消本机某次执行的 context。任务需要检查 `ctx.Done()` 或把 `ctx` 传递给数据库、HTTP 等操作。取消不会暂停后续调度，也不会强制终止 goroutine。
+- `Running(ctx, task, instanceID) ([]RunInfo, error)` 返回本机及共享存储中其他实例的运行记录。筛选项传空字符串表示全部。
+- `Instances(ctx) ([]InstanceInfo, error)` 返回实例会话、心跳和在线状态。内存模式只返回本机。
+- `StopRun(runID string) error` 和 `StopRunContext(ctx, runID) error` 请求取消指定执行。本机直接取消，跨实例通过共享数据库投递请求。任务需要检查 `ctx.Done()` 或把 `ctx` 传递给数据库、HTTP 等操作。取消不会暂停后续调度，也不会强制终止 goroutine。
+- `RetryRun(ctx, runID) (string, error)` 和 `RetryLog(ctx, id uint64) (string, error)` 根据失败记录异步发起一次手动执行，返回新 `run_id`。后者也支持没有执行标识的旧日志。
 - `Logs(ctx, LogQuery)`：分页查询任务执行日志。
 - `Output(ctx context.Context) io.Writer`：返回当前任务执行的输出 Writer，任务内写入的内容随执行日志落库到 `output` 列；每次写入默认补一个换行（内容已以 `\n` 结尾时不重复补），便于页面按行展示；不在调度任务上下文中时返回 `io.Discard`。
 - `Writeln(ctx context.Context, args ...any)`：向任务输出写入一行，语义同 `fmt.Fprintln`（参数之间加空格、末尾换行）；不在调度任务上下文中时静默丢弃。
+
+### 上报执行进度
+
+调度器触发的任务可以调用 `worker.SetProgress(ctx, percent)` 上报 0 到 100 的整数。超出范围、上下文已取消或没有调度执行上下文时返回错误。只更新内存，业务调用无需等待数据库。初始值为 0，自动重试沿用上一次进度，业务可以重新上报 0。成功结束自动置为 100，失败、取消或超时保留最后一次进度。请以 `status` 判断最终结果。
+
+```go
+func importPages(ctx context.Context, pages int, load func(context.Context, int) error) error {
+    for i := 1; i <= pages; i++ {
+        if err := load(ctx, i); err != nil {
+            return err
+        }
+        worker.Writeln(ctx, "已完成第", i, "页")
+        if err := worker.SetProgress(ctx, i*100/pages); err != nil {
+            return err
+        }
+    }
+    return nil
+}
+```
 
 任务内记录执行输出示例：
 
@@ -460,6 +482,7 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
     hostName = "node-01"    # 可选，机器名；留空按 os.Hostname() -> POD_NAME -> APP_HOST -> unknown 获取
     storeFailurePolicy = "stop"
     syncInterval = "5s"     # 同步设置的轮询间隔
+    outputFlushInterval = "1s" # 执行中分批保存输出和进度，非正值使用默认 1 秒
     logRetentionDays = 30   # 示例保留 30 天，默认 0 不清理
     maxOutputSize = 1048576 # 每次执行输出上限，默认 1 MiB，按字节计算
 
@@ -469,6 +492,10 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 ```
 
 ### 多实例与故障处理
+
+启用共享存储后，每次调度器启动都会生成独立的 `session_id`，同名实例重启也可以区分。实例使用数据库时间登记启动、每 10 秒发送一次心跳，正常停止时标记离线。最近 30 秒内有心跳且未停止的会话显示 `online=true`。每小时清理超过 7 天无心跳的实例记录。实例在线状态和单次执行的心跳分别判断。
+
+跨实例查看与停止依赖共享数据库，不需要各实例之间直接发送 HTTP 请求。非分布式任务同样可用。滚动升级期间旧实例不会处理远程停止请求，旧版任务仍需向执行实例发起停止操作。
 
 同一组实例使用相同的 `store`、`tablePrefix`、任务注册、时区。每次管理修改只写指定字段。本机立即应用，其他实例默认每 5 秒读取一次 `spec`、`enabled`、`concurrent`、`distributed`、`timeout_ns`、`display_name`、`description` 和 `task_group`。同步间隔内各实例显示的配置可能不同。
 
@@ -488,15 +515,16 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 | 模式 | 行为 |
 | --- | --- |
-| `auto`（默认，含空值） | 自动创建三张表，为旧表补充字段、创建索引。需要 DDL 权限。 |
-| `validate` | 只读检查三张表的必需列、日志表 `id` 唯一键、状态表和租约表的 `task` 唯一键。不会修改结构，不检查完整类型、默认值或性能索引。 |
+| `auto`（默认，含空值） | 自动创建四张表，为旧表补充字段、创建索引。需要 DDL 权限。 |
+| `validate` | 只读检查四张表的必需列、日志表 `id` 唯一键、状态表和租约表的 `task` 唯一键、实例表 `session_id` 唯一键。不会修改结构，不检查完整类型、默认值或性能索引。 |
 | `manual` | 跳过建表及结构检查，由外部迁移流程准备表。表不完整时可能在首次同步或后续执行时失败。 |
 
 使用独立部署命令时，可在初始化对应 GORM 单例后调用 `worker.MigrateTaskStore("wechat", "m_")` 并检查返回错误。该调用显式执行与 `auto` 相同的建表和升级操作，不登记 Goose 版本。也可以通过[版本化 SQL 迁移](./stores.md#版本化迁移)管理结构。应用进程使用相同前缀和 `schemaMode = "validate"`，配合 `storeFailurePolicy = "stop"` 在结构缺失时停止调度。
 
 三种模式都会正常同步任务状态、写入执行日志和更新租约，因此运行账号仍需相应的数据读写权限。未知模式会报错，存储初始化和同步失败沿用上方的故障策略。以下自动补列行为只适用于 `auto`。
 
-- `<prefix>worker_task_logs`：执行日志，字段 `id, run_id, instance_id, hostname, task, status, trigger_type, start_at, end_at, duration_ms, heartbeat_at, retry_count, error, output, output_truncated, create_at`。`instance_id` / `hostname` 标识执行实例与机器名。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
+- `<prefix>worker_task_logs` 保存执行日志，字段为 `id, run_id, instance_id, session_id, hostname, task, status, trigger_type, start_at, end_at, duration_ms, heartbeat_at, retry_count, progress, stop_requested, retry_of, retry_of_id, error, output, output_truncated, create_at`。新增 `run_id` 和 `(session_id, status, stop_requested)` 索引。`output` 使用 MySQL 的 `longtext` 或 PostgreSQL/SQLite 的 `TEXT`。
+- `<prefix>worker_instances` 以 `session_id` 为主键，保存 `instance_id, hostname, started_at, heartbeat_at, stopped_at`，时间均为 Unix 秒。使用 `validate` 或 `manual` 的项目需要在启动新版本前创建此表、补齐日志表的新列及索引。可使用上方的 `MigrateTaskStore`。
 - `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, distributed, timeout_ns, display_name, description, task_group, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补列。`timeout_ns` 保存动态超时的纳秒值，NULL 沿用本地配置，0 表示显式取消超时。管理接口拒绝负值，直接写入数据库的负值会被忽略，调度器沿用本地默认超时。`distributed` 为 NULL 时沿用本地配置，修改后会同步到所有实例；开启时要求已配置 `store` 且 `storeFailurePolicy` 不能为 `memory`。`display_name`、`description`、`task_group` 为 NULL 时沿用代码/TOML 默认值。
 - `<prefix>worker_task_leases` 保存分布式任务的持有者、到期时间、最近领取的定时周期和启动触发时间。
 
@@ -504,7 +532,9 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 启用存储后，调度器在进入业务代码前插入 `running` 记录，每次重试前更新 `retry_count`。退避期间取消或写入重试次数失败时，尚未开始的尝试不计入最终统计。业务结束后更新同一条记录的耗时、结束时间、输出和最终状态。正常终态有 `success`、`failed`、`panic`、`timeout`、`cancelled`。没有进入业务代码的跳过事件直接写入 `skipped`。触发来源仍为 `cron`、`immediately`、`manual`。无法写入开始记录时，默认阻止业务执行并报告失败，显式使用 `memory` 策略时可以继续。
 
-如果带正文的终态更新失败，调度器会在写入时限内再尝试一次，省略输出和原始错误详情，优先保存执行状态。丢弃输出时会设置 `output_truncated`。若数据库持续不可用，仍可能留下未更新的运行记录。
+执行过程中，调度器按 `outputFlushInterval` 批量追加新增输出并更新进度。没有变化时跳过写入。写入失败后下次用完整快照校正，结束时再保存完整输出。所有更新都校验日志主键、`run_id` 和运行状态。实例异常退出时，已经保存的内容可以通过日志详情查看，最后一批未写入的内容可能丢失。
+
+如果带正文的终态更新失败，调度器会在写入时限内再尝试一次，保留已经写入的正文并省略原始错误详情，优先保存执行状态。丢弃输出时会设置 `output_truncated`。若数据库持续不可用，仍可能留下未更新的运行记录。
 
 日志表自动创建 `(status, heartbeat_at)` 联合索引。心跳使用数据库时间，每 10 秒刷新一次。启动时和之后每 30 秒检查一次，超过 60 秒未刷新且仍为 `running` 的记录会标为 `interrupted`，以最后心跳估算结束时间。多实例仅由成功更新该记录的实例告警。中断记录不会自动补跑。长时间数据库失联也可能导致误判，迟到的完成事件不会覆盖中断结果。
 
@@ -519,6 +549,15 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 ```bash
 # 任务列表（全部命令，含类型、启用状态、spec、来源、上次执行结果）
 curl 'http://127.0.0.1:9093/worker/tasks'
+
+# 单个任务详情，默认省略最近一次的输出，按需添加 &includeOutput=true
+curl 'http://127.0.0.1:9093/worker/tasks/detail?task=aiPrintPoll'
+
+# 正在执行的任务，task 和 instance_id 均可省略
+curl 'http://127.0.0.1:9093/worker/tasks/running?task=aiPrintPoll&instance_id=worker-1'
+
+# 调度实例列表，current 表示接收本次请求的会话
+curl 'http://127.0.0.1:9093/worker/instances'
 
 # 执行日志（分页 + 按实例/任务/状态/时间筛选，start/end 为 Unix 秒）
 curl 'http://127.0.0.1:9093/worker/logs?instance_id=worker-1&task=aiPrintPoll&status=failed&page=1&pageSize=20'
@@ -559,11 +598,19 @@ curl -X POST 'http://127.0.0.1:9093/worker/tasks/stop' -H 'Content-Type: applica
 
 # 已结束的任务按日志主键获取正文
 curl 'http://127.0.0.1:9093/worker/logs/detail?id=123'
+
+# 重试失败记录，run_id 与 id 二选一
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/retry' \
+    -H 'Content-Type: application/json' -d '{"run_id":"FAILED_RUN_ID"}'
 ```
 
-`state` 取 `idle`、`running`、`paused`、`invalid` 或 `unavailable`。`next_run_at` 为下次计划时间（RFC 3339），无计划时省略。`manual` 表示允许手动执行，`runs` 包含当前实例的执行标识、任务名、触发来源和开始时间。停止和 SSE 请求应发往执行实例，已结束或其他实例的执行返回 404。
+`state` 取 `idle`、`running`、`paused`、`invalid` 或 `unavailable`。`next_run_at` 为下次计划时间（RFC 3339），无计划时省略。`manual` 表示允许手动执行。`GET /worker/tasks` 保持本机视角。详情接口按本机注册名读取任务配置，合并各实例的 `runs`，有存储时读取该任务日志主键最大的记录作为 `last_run`。运行列表返回数组，包含 `run_id`、`instance_id`、`session_id`、`progress`、`stop_requested` 和重试信息。远程执行以数据库中尚未过期的运行记录为准。
 
-SSE 从已采集的内容开始，事件依次包含 `start`、增量 `output`（JSON 字符串）、周期性 `heartbeat`、最终 `end`。接收端在 `end` 后关闭连接。任务输出由 `worker.Output(ctx)` 或 `worker.Writeln` 提供。进程意外退出可能丢失尚未落库的输出。
+**跨实例停止**。请求使用 `run_id`，远程请求将该条运行记录的 `stop_requested` 设为真。执行实例有任务运行时每秒查询一次本会话的停止请求，并在自动重试前再次检查。返回 `cancellation_requested=true` 表示已受理，最终状态以执行日志为准。任务可能在请求送达前正常结束。远程执行必须已落库、仍在运行且执行心跳未过期。所属调度会话也必须在线，已停止或最近 30 秒内没有心跳的会话无法接收请求。
+
+**实时订阅**。SSE 从已采集的内容开始，发送 `start`、`progress`（初始值和变化时的百分比）、增量 `output`（JSON 字符串）、周期性 `heartbeat` 和最终 `end`。本机每 250 毫秒读取内存，其他实例每秒按字符偏移查询已保存的增量，延迟还取决于 `outputFlushInterval`。开始订阅时找不到运行记录返回 404。订阅后若远程日志不可用，发送 `error`。客户端收到 `end` 或 `error` 应关闭连接。
+
+**手动重试**。仅接受 `failed`、`panic`、`timeout` 和 `interrupted` 记录。无存储时仅可用 `run_id` 重试本机该任务最近一次失败。接收请求的实例使用当前代码和配置重新执行，重新检查手动权限、并发限制及租约。只允许命令行执行的命令无法通过历史记录触发。原日志保留，新记录使用 `manual` 来源并通过 `retry_of` 和 `retry_of_id` 关联原执行标识和日志主键。每次请求都是独立触发，重复提交前应确认业务幂等。
 
 HTTP 日志列表和任务列表中的已落库结果默认省略正文内容。旧客户端可加 `?includeOutput=true`，也可按需读取详情。Go 接口 `Logs` 默认仍返回正文，设置 `LogQuery.Summary = true` 可跳过读取正文。
 

@@ -21,6 +21,7 @@ func (s *Scheduler) beginLog(store *taskStore, r *activeRun) error {
 	ctx, cancel := context.WithTimeout(r.ctx, 5*time.Second)
 	defer cancel()
 	entry := TaskLog{
+		SessionID: r.SessionID, RetryOf: r.RetryOf, RetryOfID: r.RetryOfID,
 		RunID: r.RunID, InstanceID: cmp.Or(r.InstanceID, s.config.InstanceID), HostName: cmp.Or(r.HostName, s.config.HostName),
 		Task: r.Task, Trigger: r.Trigger, Status: TaskStatusRunning,
 		StartAt: r.StartAt.Unix(), CreateAt: r.StartAt.Unix(),
@@ -49,11 +50,19 @@ func (t *taskStore) runningLog(ctx context.Context, id uint64, runID string) *go
 }
 
 func (t *taskStore) updateRetries(ctx context.Context, r *activeRun, attempt int) error {
-	res := t.runningLog(ctx, r.logID, r.RunID).Update("retry_count", attempt)
+	// 远程停止可能先于本机下一次轮询到达。停止请求一经落库就不再启动新尝试。
+	res := t.runningLog(ctx, r.logID, r.RunID).Where("stop_requested = ?", false).Update("retry_count", attempt)
 	if res.Error != nil {
 		return res.Error
 	}
 	if res.RowsAffected == 0 {
+		var n int64
+		if err := t.runningLog(ctx, r.logID, r.RunID).Where("stop_requested = ?", true).Count(&n).Error; err != nil {
+			return err
+		}
+		if n > 0 {
+			return context.Canceled
+		}
 		return errors.New("run no longer active during retry")
 	}
 	return nil
@@ -64,14 +73,77 @@ func (t *taskStore) refreshHeartbeat(ctx context.Context, r *activeRun) (bool, e
 	return res.RowsAffected == 1, res.Error
 }
 
+// flushCursor 仅由本次执行的心跳 goroutine 持有。写入结果不确定时，下次用完整快照校正。
+type flushCursor struct {
+	offset, progress   int
+	truncated, replace bool
+}
+
+func (c *flushCursor) flush(ctx context.Context, t *taskStore, r *activeRun) error {
+	if r.output == nil {
+		return nil
+	}
+	offset := c.offset
+	if c.replace {
+		offset = 0
+	}
+	chunk, truncated := r.output.snapshot(offset)
+	progress := int(r.output.progress.Load())
+	if chunk == "" && progress == c.progress && truncated == c.truncated && !c.replace {
+		return nil
+	}
+	fields := map[string]any{"progress": progress, "output_truncated": truncated}
+	if offset == 0 && (chunk != "" || c.replace) {
+		fields["output"] = chunk
+	} else if chunk != "" {
+		expr := "COALESCE(output, '') || ?"
+		if t.db.Dialector.Name() == "mysql" {
+			expr = "CONCAT(COALESCE(output, ''), ?)"
+		}
+		fields["output"] = gorm.Expr(expr, chunk)
+	}
+	res := t.runningLog(ctx, r.logID, r.RunID).Updates(fields)
+	if res.Error != nil {
+		c.replace = true
+		return res.Error
+	}
+	if res.RowsAffected == 0 {
+		// 触发器可能连续跳过更新。仅在完整快照已落库时接受 MySQL 的零行变更。
+		if !c.replace {
+			c.replace = true
+			return errors.New("worker output flush affected no rows")
+		}
+		var saved TaskLog
+		check := t.runningLog(ctx, r.logID, r.RunID).Select("output, progress, output_truncated").Limit(1).Find(&saved)
+		if check.Error != nil {
+			return check.Error
+		}
+		if check.RowsAffected != 1 || saved.Output != chunk || saved.Progress != progress || saved.OutputTruncated != truncated {
+			return errors.New("worker output snapshot not persisted")
+		}
+	}
+	*c = flushCursor{offset: offset + len(chunk), progress: progress, truncated: truncated}
+	return nil
+}
+
 // 保持心跳直到任务真正返回，即使它暂时未响应取消信号。
 func (s *Scheduler) heartbeat(store *taskStore, r *activeRun, finish <-chan struct{}) {
 	ticker := time.NewTicker(heartbeatInterval)
 	defer ticker.Stop()
+	flush := time.NewTicker(s.config.OutputFlushInterval)
+	defer flush.Stop()
+	var cursor flushCursor
 	for {
 		select {
 		case <-finish:
 			return
+		case <-flush.C:
+			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			err := cursor.flush(ctx, store, r)
+			cancel()
+			if err != nil {
+				s.logger.Warn("flush worker output failed", zap.Error(err), zap.String("run_id", r.RunID))
+			}
 		case <-ticker.C:
 			ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			active, err := store.refreshHeartbeat(ctx, r)
@@ -89,11 +161,18 @@ func (s *Scheduler) heartbeat(store *taskStore, r *activeRun, finish <-chan stru
 // recordLog 只有未开始执行的触发（例如并发跳过）或创建记录失败才直接插入终态。
 func (s *Scheduler) recordLog(r *activeRun, status, msg string) TaskLog {
 	end := time.Now()
+	s.mu.Lock()
+	info := r.info()
+	s.mu.Unlock()
 	entry := TaskLog{
+		SessionID: r.SessionID, RetryOf: r.RetryOf, RetryOfID: r.RetryOfID, Progress: info.Progress, StopRequested: info.StopRequested,
 		ID: r.logID, RunID: r.RunID, InstanceID: cmp.Or(r.InstanceID, s.config.InstanceID), HostName: cmp.Or(r.HostName, s.config.HostName),
 		Task: r.Task, Trigger: r.Trigger, Status: status,
 		StartAt: r.StartAt.Unix(), EndAt: end.Unix(), CreateAt: r.StartAt.Unix(),
 		DurationMs: end.Sub(r.StartAt).Milliseconds(), Error: msg, RetryCount: r.RetryCount,
+	}
+	if status == TaskStatusSuccess {
+		entry.Progress = 100
 	}
 	if r.output != nil {
 		entry.Output, entry.OutputTruncated = r.output.snapshot(0)
@@ -108,7 +187,10 @@ func (s *Scheduler) recordLog(r *activeRun, status, msg string) TaskLog {
 			fields := map[string]any{
 				"status": status, "duration_ms": entry.DurationMs, "end_at": entry.EndAt, "error": msg,
 				"output": entry.Output, "output_truncated": entry.OutputTruncated, "retry_count": entry.RetryCount,
-				"heartbeat_at": 0,
+				"heartbeat_at": 0, "progress": entry.Progress,
+			}
+			if entry.StopRequested {
+				fields["stop_requested"] = true
 			}
 			res := store.runningLog(ctx, r.logID, r.RunID).Updates(fields)
 			if res.Error != nil && ctx.Err() == nil && (entry.Output != "" || msg != "") {
@@ -126,6 +208,14 @@ func (s *Scheduler) recordLog(r *activeRun, status, msg string) TaskLog {
 				// 其他实例已确认中断时，迟到的完成事件不能覆盖它或重复告警。
 				entry.Status = TaskStatusInterrupted
 				entry.Error = "run no longer active at completion"
+				entry.Progress = info.Progress
+				var saved TaskLog
+				if store.db.WithContext(ctx).Table(store.logTable).Where("id = ? AND run_id = ? AND status = ?", r.logID, r.RunID, TaskStatusInterrupted).Take(&saved).Error == nil {
+					entry = saved
+					if r.output != nil {
+						r.output.progress.Store(int32(saved.Progress))
+					}
+				}
 				s.mu.Lock()
 				s.lastResults[r.Task] = &entry
 				s.mu.Unlock()
@@ -135,6 +225,9 @@ func (s *Scheduler) recordLog(r *activeRun, status, msg string) TaskLog {
 		if err != nil {
 			s.logger.Error("write worker task result failed", zap.String("run_id", r.RunID), zap.Error(err))
 		}
+	}
+	if r.output != nil && status == TaskStatusSuccess {
+		r.output.progress.Store(100)
 	}
 	s.mu.Lock()
 	s.lastResults[r.Task] = &entry

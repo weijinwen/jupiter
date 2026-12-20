@@ -17,9 +17,11 @@ package worker
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
+	"sync/atomic"
 	"unicode/utf8"
 )
 
@@ -33,6 +35,24 @@ type taskOutput struct {
 	buf       bytes.Buffer
 	limit     int
 	truncated bool
+	progress  atomic.Int32
+}
+
+// SetProgress 更新本次执行的进度百分比。仅调度任务上下文支持进度上报。
+func SetProgress(ctx context.Context, percent int) error {
+	if percent < 0 || percent > 100 {
+		return errors.New("worker progress must be between 0 and 100")
+	}
+	if ctx != nil {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		if output, ok := ctx.Value(outputKey{}).(*taskOutput); ok {
+			output.progress.Store(int32(percent))
+			return nil
+		}
+	}
+	return errors.New("worker progress requires a scheduled run")
 }
 
 // Write 追加一次输出，内容未以 \n 结尾时自动补一个换行

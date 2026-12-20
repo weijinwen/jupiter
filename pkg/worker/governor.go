@@ -24,6 +24,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // response 管理端点统一 JSON 响应
@@ -340,6 +341,10 @@ func handleStats(w http.ResponseWriter, r *http.Request) {
 
 // RegisterGovernorHandlers registers worker management routes on the governor's mux.
 func RegisterGovernorHandlers(register func(string, http.HandlerFunc)) {
+	register("/worker/tasks/detail", manage(http.MethodGet, taskDetail))
+	register("/worker/tasks/running", manage(http.MethodGet, runningTasks))
+	register("/worker/tasks/retry", manage(http.MethodPost, retryTask))
+	register("/worker/instances", manage(http.MethodGet, listInstances))
 	register("/worker/tasks", handleTasks)
 	register("/worker/logs", handleLogs)
 	register("/worker/tasks/enable", handleTaskEnable)
@@ -368,7 +373,11 @@ func handleTaskStop(w http.ResponseWriter, r *http.Request) {
 		writeError(w, 400, "run_id is required")
 		return
 	}
-	if err := s.StopRun(req.RunID); err != nil {
+	if err := s.StopRunContext(r.Context(), req.RunID); err != nil {
+		if errors.Is(err, errTaskStore) {
+			writeError(w, 503, "worker store unavailable")
+			return
+		}
 		writeError(w, 404, err.Error())
 		return
 	}
@@ -409,7 +418,7 @@ func handleLogDetail(w http.ResponseWriter, r *http.Request) {
 	writeOK(w, log)
 }
 
-// SSE 订阅本机运行中的任务。慢客户端只影响自身，任务写入不会等待浏览器。
+// SSE 本机直接读取缓冲区，其他实例按字符偏移读取已落库的增量。
 func handleStream(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet {
 		writeError(w, 405, "method not allowed")
@@ -419,17 +428,44 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	if s == nil {
 		return
 	}
-	id := r.URL.Query().Get("run_id")
+	id := strings.TrimSpace(r.URL.Query().Get("run_id"))
+	if id == "" {
+		writeError(w, 400, "run_id is required")
+		return
+	}
 	s.mu.Lock()
 	run := s.active[id]
 	var info RunInfo
 	if run != nil {
-		info = run.RunInfo
+		info = run.info()
 	}
 	s.mu.Unlock()
-	if run == nil {
-		writeError(w, 404, "run not active on this instance")
-		return
+	var remote TaskLog
+	var finished <-chan struct{}
+	store := s.getStore()
+	interval := 250 * time.Millisecond
+	if run != nil {
+		finished = run.done
+	} else {
+		if store == nil {
+			writeError(w, 404, "run not active")
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+		res := store.db.WithContext(ctx).Table(store.logTable).
+			Where("run_id = ? AND status = ? AND heartbeat_at > "+store.epoch()+" - ?", id, TaskStatusRunning, staleSeconds).
+			Limit(1).Find(&remote)
+		cancel()
+		if res.Error != nil {
+			writeError(w, 503, "worker store unavailable")
+			return
+		}
+		if res.RowsAffected == 0 {
+			writeError(w, 404, "run not active")
+			return
+		}
+		info = remote.runInfo()
+		interval = time.Second
 	}
 	w.Header().Set("Content-Type", "text/event-stream")
 	w.Header().Set("Cache-Control", "no-cache")
@@ -449,15 +485,48 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 	if emit("start", info) != nil {
 		return
 	}
-	ticker := time.NewTicker(250 * time.Millisecond)
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
 	heartbeat := time.NewTicker(5 * time.Second)
 	defer heartbeat.Stop()
 	offset := 0
 	done := false
+	progress := -1
+	refresh := false
 	for {
-		chunk, truncated := run.output.snapshot(offset)
-		offset += len(chunk)
+		var chunk string
+		var truncated bool
+		var current int
+		if run != nil {
+			chunk, truncated = run.output.snapshot(offset)
+			offset += len(chunk)
+			current = int(run.output.progress.Load())
+		} else {
+			if refresh {
+				var tail TaskLog
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				res := store.db.WithContext(ctx).Table(store.logTable).
+					Select("status, progress, output_truncated, SUBSTR(output, ?) AS output", offset+1).
+					Where("id = ? AND run_id = ?", remote.ID, id).Limit(1).Find(&tail)
+				cancel()
+				if res.Error != nil || res.RowsAffected == 0 {
+					_ = emit("error", "run log unavailable")
+					return
+				}
+				tail.ID = remote.ID
+				remote = tail
+			}
+			chunk, truncated, current = remote.Output, remote.OutputTruncated, remote.Progress
+			offset += utf8.RuneCountInString(chunk)
+			done = remote.Status != TaskStatusRunning
+			refresh = true
+		}
+		if current != progress {
+			if emit("progress", current) != nil {
+				return
+			}
+			progress = current
+		}
 		if len(chunk) > 0 && emit("output", chunk) != nil {
 			return
 		}
@@ -468,7 +537,7 @@ func handleStream(w http.ResponseWriter, r *http.Request) {
 		select {
 		case <-r.Context().Done():
 			return
-		case <-run.done:
+		case <-finished:
 			done = true
 		case <-heartbeat.C:
 			if emit("heartbeat", nil) != nil {

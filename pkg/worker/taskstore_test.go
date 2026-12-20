@@ -157,7 +157,8 @@ func TestTaskStoreMigrateUpgradesLegacyTable(t *testing.T) {
 
 	store, err := newTaskStore(dsnName, "")
 	require.NoError(t, err)
-	for _, column := range []string{"output", "run_id", "instance_id", "hostname", "output_truncated", "heartbeat_at", "retry_count"} {
+	require.True(t, db.Migrator().HasTable(store.instanceTable))
+	for _, column := range []string{"output", "run_id", "instance_id", "hostname", "output_truncated", "heartbeat_at", "retry_count", "session_id", "stop_requested", "progress", "retry_of", "retry_of_id"} {
 		require.True(t, db.Migrator().HasColumn(store.logTable, column), column)
 	}
 	for _, column := range []string{"timeout_ns", "distributed", "display_name", "description", "task_group"} {

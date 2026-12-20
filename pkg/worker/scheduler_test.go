@@ -436,6 +436,7 @@ func TestSchedulerConfigFromConf(t *testing.T) {
     storeFailurePolicy = "retry"
     schemaMode = "validate"
     syncInterval = "3s"
+    outputFlushInterval = "750ms"
     maxOutputSize = 256
     logRetentionDays = 5
 
@@ -457,6 +458,7 @@ func TestSchedulerConfigFromConf(t *testing.T) {
 	assert.Equal(t, 5*time.Second, cfg.StopTimeout)
 	assert.Equal(t, "retry", cfg.StoreFailurePolicy)
 	assert.Equal(t, "validate", cfg.SchemaMode)
+	assert.Equal(t, 750*time.Millisecond, cfg.OutputFlushInterval)
 	assert.Equal(t, 3*time.Second, cfg.SyncInterval)
 	assert.Equal(t, 256, cfg.MaxOutputSize)
 	assert.Equal(t, 5, cfg.LogRetentionDays)

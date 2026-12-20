@@ -24,9 +24,10 @@ func (c *SchedulerConfig) validateSchemaMode() error {
 // validateSchema 只读检查调度所需的列和冲突键。不依赖外部迁移使用的索引名。
 func (t *taskStore) validateSchema() error {
 	for _, spec := range []struct{ table, columns, key string }{
-		{t.logTable, "id run_id instance_id hostname task status trigger_type start_at end_at duration_ms error output create_at output_truncated heartbeat_at retry_count", "id"},
+		{t.logTable, "id run_id instance_id hostname task status trigger_type start_at end_at duration_ms error output create_at output_truncated heartbeat_at retry_count progress stop_requested session_id retry_of retry_of_id", "id"},
 		{t.stateTable, "id task enabled spec concurrent distributed timeout_ns display_name description task_group update_at", "task"},
 		{t.leaseTable, "task owner_id expires_at last_slot last_start", "task"},
+		{t.instanceTable, "session_id instance_id hostname started_at heartbeat_at stopped_at", "session_id"},
 	} {
 		rows, err := t.db.Raw("SELECT * FROM " + t.quote(spec.table) + " WHERE 1=0").Rows()
 		if err != nil {

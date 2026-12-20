@@ -71,6 +71,8 @@ type SchedulerConfig struct {
 	StoreFailurePolicy string `json:"storeFailurePolicy" toml:"storeFailurePolicy"`
 	// SyncInterval 轮询共享任务设置的间隔，默认 5 秒。
 	SyncInterval time.Duration `json:"syncInterval" toml:"syncInterval"`
+	// OutputFlushInterval 批量写入输出和进度的间隔，默认 1 秒。
+	OutputFlushInterval time.Duration `json:"outputFlushInterval" toml:"outputFlushInterval"`
 	// LogRetentionDays 默认 0 不自动清理。
 	LogRetentionDays int `json:"logRetentionDays" toml:"logRetentionDays"`
 	// MaxOutputSize 每次执行最多保留的输出字节数，默认 1 MiB。
@@ -157,11 +159,12 @@ type TaskInfo struct {
 // DefaultSchedulerConfig 返回调度器默认配置
 func DefaultSchedulerConfig() *SchedulerConfig {
 	return &SchedulerConfig{
-		StopTimeout:        defaultStopTimeout,
-		SyncInterval:       5 * time.Second,
-		MaxOutputSize:      1 << 20,
-		StoreFailurePolicy: "stop",
-		SchemaMode:         "auto",
+		StopTimeout:         defaultStopTimeout,
+		SyncInterval:        5 * time.Second,
+		OutputFlushInterval: time.Second,
+		MaxOutputSize:       1 << 20,
+		StoreFailurePolicy:  "stop",
+		SchemaMode:          "auto",
 	}
 }
 
@@ -196,6 +199,8 @@ type Scheduler struct {
 	active    map[string]*activeRun
 	// store 日志与调度设置存储。
 	store            *taskStore
+	sessionID        string
+	startedAt        int64
 	storeTried       bool
 	storeUnavailable bool
 	baseCtx          context.Context
@@ -228,12 +233,16 @@ func NewScheduler(config *SchedulerConfig) *Scheduler {
 	if config.MaxOutputSize <= 0 {
 		config.MaxOutputSize = 1 << 20
 	}
+	if config.OutputFlushInterval <= 0 {
+		config.OutputFlushInterval = time.Second
+	}
 	if config.StopTimeout <= 0 {
 		config.StopTimeout = defaultStopTimeout
 	}
 	config.HostName = resolveHostName(config.HostName)
 	config.InstanceID = resolveInstanceID(config.InstanceID, config.HostName)
 	return &Scheduler{
+		sessionID:   rand.Text(),
 		config:      config,
 		logger:      xlog.Jupiter(),
 		entries:     make(map[string]*scheduledTask),
@@ -377,6 +386,9 @@ func (s *Scheduler) Start() error {
 			s.logger.Error("cron task command not registered or restricted", zap.String("task", name))
 		}
 	}
+	s.mu.Lock()
+	s.startedAt = time.Now().Unix()
+	s.mu.Unlock()
 	if err := s.prepareStore(merged, commands); err != nil {
 		return err
 	}
@@ -384,6 +396,9 @@ func (s *Scheduler) Start() error {
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
+		if store := s.getStore(); store != nil {
+			s.markStopped(store)
+		}
 		return errors.New("scheduler already stopped")
 	}
 	if s.store == nil {
@@ -412,6 +427,8 @@ func (s *Scheduler) Start() error {
 	s.started = true
 	registered := len(s.entries)
 	if s.store != nil {
+		s.wg.Add(1)
+		go s.monitorInstance(s.baseCtx, s.store)
 		s.wg.Add(1)
 		go s.maintain(s.baseCtx, s.store)
 		s.wg.Add(1)
@@ -532,15 +549,15 @@ func (s *Scheduler) Stop() {
 
 // runTask 是 cron 和启动触发的同步入口。
 func (s *Scheduler) runTask(name, trigger string, entry *scheduledTask) {
-	_, _ = s.startRun(name, trigger, entry, false)
+	_, _ = s.startRun(name, trigger, entry, false, nil)
 }
 
 // RunOnceID 异步执行并返回可用于查看输出和取消的标识。
 func (s *Scheduler) RunOnceID(name string) (string, error) {
-	return s.startRun(name, TaskTriggerManual, nil, true)
+	return s.startRun(name, TaskTriggerManual, nil, true, nil)
 }
 
-func (s *Scheduler) startRun(name, trigger string, entry *scheduledTask, async bool) (string, error) {
+func (s *Scheduler) startRun(name, trigger string, entry *scheduledTask, async bool, parent *TaskLog) (string, error) {
 	s.mu.Lock()
 	if !s.started || s.stopped {
 		s.mu.Unlock()
@@ -564,6 +581,7 @@ func (s *Scheduler) startRun(name, trigger string, entry *scheduledTask, async b
 	id := rand.Text()
 	run := &activeRun{
 		RunInfo: RunInfo{
+			SessionID:  s.sessionID,
 			InstanceID: s.config.InstanceID,
 			HostName:   s.config.HostName,
 			RunID:      id,
@@ -572,6 +590,10 @@ func (s *Scheduler) startRun(name, trigger string, entry *scheduledTask, async b
 			StartAt:    time.Now(),
 		},
 		done: make(chan struct{}),
+	}
+	if parent != nil {
+		run.RetryOf = parent.RunID
+		run.RetryOfID = parent.ID
 	}
 	if trigger == TaskTriggerCron && task.Distributed {
 		run.slot = s.cron.Entry(entry.id).Prev.Unix()
@@ -641,7 +663,7 @@ func (s *Scheduler) Tasks() []TaskInfo {
 	}
 	runs := make(map[string][]RunInfo)
 	for _, run := range s.active {
-		runs[run.Task] = append(runs[run.Task], run.RunInfo)
+		runs[run.Task] = append(runs[run.Task], run.info())
 	}
 	infos := make([]TaskInfo, 0, len(names))
 	for _, name := range names {
@@ -707,6 +729,10 @@ func (s *Scheduler) Tasks() []TaskInfo {
 		}
 		if lr, ok := s.lastResults[name]; ok {
 			snapshot := *lr
+			if r := s.active[lr.RunID]; r != nil && lr.Status == TaskStatusRunning {
+				info := r.info()
+				snapshot.Progress, snapshot.StopRequested = info.Progress, info.StopRequested
+			}
 			info.LastRun = &snapshot
 		}
 		infos = append(infos, info)

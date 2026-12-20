@@ -12,15 +12,29 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// RunInfo 描述本实例正在执行的任务。
+// RunInfo 描述正在执行的任务。
 type RunInfo struct {
-	InstanceID string    `json:"instance_id"`
-	HostName   string    `json:"hostname"`
-	RetryCount int       `json:"retry_count"`
-	RunID      string    `json:"run_id"`
-	Task       string    `json:"task"`
-	Trigger    string    `json:"trigger"`
-	StartAt    time.Time `json:"start_at"`
+	Progress      int       `json:"progress"`
+	StopRequested bool      `json:"stop_requested"`
+	RetryOf       string    `json:"retry_of,omitempty"`
+	RetryOfID     uint64    `json:"retry_of_id,omitempty"`
+	SessionID     string    `json:"session_id,omitempty"`
+	InstanceID    string    `json:"instance_id"`
+	HostName      string    `json:"hostname"`
+	RetryCount    int       `json:"retry_count"`
+	RunID         string    `json:"run_id"`
+	Task          string    `json:"task"`
+	Trigger       string    `json:"trigger"`
+	StartAt       time.Time `json:"start_at"`
+}
+
+// 调用时持有 Scheduler.mu，进度由业务 goroutine 独立更新。
+func (r *activeRun) info() RunInfo {
+	info := r.RunInfo
+	if r.output != nil {
+		info.Progress = int(r.output.progress.Load())
+	}
+	return info
 }
 
 type activeRun struct {
@@ -36,14 +50,7 @@ type activeRun struct {
 
 // StopRun 请求取消指定执行。任务应检查 ctx.Done() 并主动返回。
 func (s *Scheduler) StopRun(id string) error {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	r := s.active[id]
-	if r == nil {
-		return fmt.Errorf("run not active on this instance: %s", id)
-	}
-	r.cancel()
-	return nil
+	return s.StopRunContext(context.Background(), id)
 }
 
 func (s *Scheduler) executeRun(r *activeRun, task TaskConfig, cmd Command) (status, msg string) {

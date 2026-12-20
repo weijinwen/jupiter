@@ -55,6 +55,9 @@ func (s *Scheduler) runAttempts(r *activeRun, task TaskConfig, cmd Command) (str
 				err := s.getStore().updateRetries(ctx, r, attempt)
 				cancel()
 				if err != nil {
+					if errors.Is(err, context.Canceled) && r.ctx.Err() == nil {
+						s.cancelLocal(r.RunID)
+					}
 					return runResult(r.ctx, err)
 				}
 			}
