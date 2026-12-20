@@ -30,6 +30,9 @@ func (a *Application) WithOptions(options ...Option) {
 
 func WithDisable(d Disable) Option {
 	return func(a *Application) {
+		// 惰性初始化，支持零值实例在 Startup 前设置：
+		// app := &Application{}; app.WithOptions(WithDisable(...)); app.Startup()
+		a.ensureFields()
 		a.disableMap[d] = true
 	}
 }

@@ -281,6 +281,8 @@ func TestApplication_RunStopsWorkerOnServerError(t *testing.T) {
 		case <-time.After(3 * time.Second):
 		}
 	}).Return(assert.AnError).Once()
+	// server 出错后 Run 会触发完整优雅停机
+	srv.On("GracefulStop", mock.Anything).Return(nil).Once()
 	require.ErrorIs(t, app.Run(srv), assert.AnError)
 	select {
 	case <-finished:

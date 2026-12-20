@@ -303,11 +303,14 @@ func main() {
 
 ### 禁用参数解析
 
-`WithDisable(DisableParserFlag)` 会在 `parseFlags` 中跳过 `flag.Parse()`。注意 `DefaultApp()`/`New()` 在 `initialize()` 内已执行解析，因此在创建应用后再设置无法阻止首次解析，主要用于手动 `Startup` 或测试场景：
+`WithDisable(DisableParserFlag)` 会在 `parseFlags` 中跳过 `flag.Parse()`。注意 `DefaultApp()`/`New()` 在 `initialize()` 内已执行解析，创建后再设置无法阻止首次解析；应使用零值实例在 `Startup` 之前设置：
 
 ```go
-app := application.DefaultApp()
+app := &application.Application{}
 app.WithOptions(application.WithDisable(application.DisableParserFlag))
+if err := app.Startup(); err != nil {
+    panic(err)
+}
 ```
 
 ## 最佳实践

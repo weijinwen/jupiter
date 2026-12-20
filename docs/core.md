@@ -50,6 +50,16 @@ app, err := application.New(
 // 隐藏启动 Banner（注意：必须在 initialize 之前设置；
 // DefaultApp()/New() 会立即执行 initialize 并打印 Banner，创建后再赋值不会生效。
 // 如需隐藏，可使用零值实例：app := &application.Application{HideBanner: true}; _ = app.Startup()）
+
+// 零值实例的内部字段惰性初始化，直接调用 Serve/Run/Stop/GracefulStop 不会 panic；
+// 但只有 Startup()（或 New/DefaultApp）才会解析命令行参数并加载配置。
+app := &application.Application{
+    HideBanner:          true,
+    GracefulStopTimeout: 10 * time.Second, // 信号/异常触发优雅停机的超时，零值为 3s
+}
+if err := app.Startup(); err != nil { // 参数解析失败会在此返回
+    panic(err)
+}
 ```
 
 ### 方法说明
@@ -58,12 +68,12 @@ app, err := application.New(
 |------|------|
 | `New(fns ...func() error) (*Application, error)` | 创建并初始化应用实例，依次执行 `fns`（`xgo.SerialUntilError`），返回 error |
 | `DefaultApp() *Application` | 创建默认应用实例（立即初始化，不执行额外 `fns`） |
-| `Startup(fns ...func() error) error` | 初始化应用并依次执行 `fns`；可重复调用（初始化只执行一次） |
-| `WithOptions(options ...Option)` | 应用 Option（目前仅 `WithDisable`） |
+| `Startup(fns ...func() error) error` | 初始化应用并依次执行 `fns`；可重复调用（初始化只执行一次）；参数解析失败时返回该错误且不执行 `fns` |
+| `WithOptions(options ...Option)` | 应用 Option（目前仅 `WithDisable`）；须在 `Startup` 之前调用才对参数解析生效 |
 | `Serve(s ...server.Server) error` | 注册服务器（登记到 `servers` 列表，不启动） |
-| `Run(servers ...server.Server) error` | 追加服务器，执行 `Stage_BeforeRun` 钩子，启动全部服务器并阻塞等待退出信号 |
-| `Stop()` | 立即停止应用（执行 `Stage_BeforeStop` → 调用各 server 的 `Stop` → `Stage_AfterStop`） |
-| `GracefulStop(ctx context.Context)` | 优雅停止应用（按传入 ctx 调用各 server 的 `GracefulStop`） |
+| `Run(servers ...server.Server) error` | 追加服务器，执行 `Stage_BeforeRun` 钩子，启动全部服务器并阻塞至停机流程（含 `Stage_AfterStop`）完成。任一 server 的 `Serve` 返回错误时，自动以 `GracefulStopTimeout` 触发优雅停机并返回该错误；停机后再次调用返回 `ErrStopped` |
+| `Stop() error` | 立即停止应用（`Stage_BeforeStop` → 并行停止 worker 与各 server 的 `Stop` → 等待 `Serve` 退出 → `Stage_AfterStop`），返回各 server 停止错误的 `errors.Join` 汇总 |
+| `GracefulStop(ctx context.Context) error` | 优雅停止应用（流程同 `Stop`，按传入 ctx 调用各 server 的 `GracefulStop`）；`Stop`/`GracefulStop` 只执行一次，重复调用返回首次结果 |
 | `RegisterHooks(stage hooks.Stage, fns ...func())` | 注册生命周期钩子 |
 | `RegisterWorker(name string, fn func(ctx context.Context) error)` | 注册 Worker（等价 `worker.RegisterFunc`） |
 
@@ -79,11 +89,13 @@ const (
     DisableParserFlag Disable = 1 // 禁用命令行参数解析
 )
 
-// 使用方式
+// 使用方式：须在 Startup 之前设置（New/DefaultApp 创建时已解析参数）
+app := &application.Application{}
 app.WithOptions(application.WithDisable(application.DisableParserFlag))
+_ = app.Startup()
 ```
 
-> 仅保留 `DisableParserFlag`，它在 `parseFlags` 中被检查并跳过 `flag.Parse()`；根包同样导出 `jupiter.WithDisable(jupiter.DisableParserFlag)`。
+> 仅保留 `DisableParserFlag`，它在 `parseFlags` 中被检查并跳过 `flag.Parse()`；根包同样导出 `jupiter.WithDisable(jupiter.DisableParserFlag)`。零值实例调用 `WithDisable` 不会 panic（内部字段惰性初始化）。
 
 ## 生命周期钩子 (Hooks)
 
@@ -142,7 +154,7 @@ Jupiter 自动监听系统信号，实现优雅停机。
 补充说明：
 
 - 非 Windows 平台监听 `SIGQUIT`、`os.Interrupt`（SIGINT）、`SIGTERM`；Windows 平台仅监听 `SIGQUIT` 与 `os.Interrupt`。
-- `Application.waitSignals` 收到优雅停机信号后，以 3 秒超时的 context 调用 `GracefulStop`。
+- `Application.waitSignals` 收到优雅停机信号后，以 `Application.GracefulStopTimeout`（零值时默认 3 秒）超时的 context 调用 `GracefulStop`。
 - 收到第二次信号时会直接 `os.Exit(128 + 信号值)` 强制退出。
 
 ### 自定义信号处理

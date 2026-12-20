@@ -382,7 +382,9 @@ app.RegisterHooks(hooks.Stage_BeforeStop, func() {
 ```
 
 说明：
-- 信号触发的 `GracefulStop` 使用固定 3 秒的 context 超时；也可在代码中直接调用 `app.GracefulStop(ctx)` 自定义超时。
+- 信号触发的 `GracefulStop` 使用 `Application.GracefulStopTimeout` 作为 context 超时（零值时默认 3 秒，需在 `Run` 前设置）；也可在代码中直接调用 `app.GracefulStop(ctx)` 自定义超时。
+- 任一服务器 `Serve` 返回错误（如运行期异常）时，`Run` 会自动优雅停止其余服务器、执行 `BeforeStop`/`AfterStop` 钩子后再返回该错误。
+- `Stop`/`GracefulStop` 返回各服务器停止错误的汇总；`Run` 在整个停机流程（含 `AfterStop`）结束后才返回。
 - 各服务器的排空超时由服务器配置项 `shutdownTimeout` 控制（xgin 默认 0 沿用调用方 ctx，xhertz 默认 0 沿用 Hertz 默认 5s）。
 - 当前不存在 `jupiter.WithShutdownTimeout`、`AddShutdownHook` 等 API。
 

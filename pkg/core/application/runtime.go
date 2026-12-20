@@ -13,12 +13,18 @@ var (
 )
 
 func init() {
-	hn, err := os.Hostname()
-	if err != nil {
-		panic(err)
-	}
+	hostname = resolveHostname(os.Hostname)
+}
 
-	hostname = hn
+// resolveHostname 获取主机名，失败时依次回落环境变量 HOSTNAME 与 "unknown"，避免导入包即 panic
+func resolveHostname(get func() (string, error)) string {
+	if hn, err := get(); err == nil && hn != "" {
+		return hn
+	}
+	if hn := os.Getenv("HOSTNAME"); hn != "" {
+		return hn
+	}
+	return "unknown"
 }
 
 // 通用状态信息
