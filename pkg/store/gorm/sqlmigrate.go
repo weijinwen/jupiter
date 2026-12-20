@@ -498,18 +498,20 @@ func runSQLMigrationDatabase(ctx context.Context, target *sqlMigrationTarget) er
 	if err != nil {
 		return err
 	}
-	if dialect == goose.DialectMySQL && target.opts.lock && sqlDB.Stats().MaxOpenConnections == 1 {
-		sqlDB, err = openMySQLLockPool(dialector)
-		if err != nil {
-			return err
-		}
-		defer sqlDB.Close()
+	sqlDB, cleanup, err := target.lockPoolIfNeeded(sqlDB, dialector, dialect)
+	if err != nil {
+		return err
 	}
+	defer cleanup()
 	store, err := newChecksumStore(target, dialect)
 	if err != nil {
 		return err
 	}
 	store.remaining = target.steps()
+	store.needsLock = target.opts.lock && (dialect == goose.DialectMySQL || dialect == goose.DialectPostgres)
+	if !store.needsLock && (target.change.command == "run" || target.change.command == "" || target.change.command == "up-to") {
+		store.skipFirstList = true
+	}
 	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, store)
 	if err != nil {
 		return err
@@ -524,8 +526,11 @@ func runSQLMigrationDatabase(ctx context.Context, target *sqlMigrationTarget) er
 			return fmt.Errorf("migration file list changed after preflight at %s", source.Path)
 		}
 	}
-	if err = store.ensure(ctx, sqlDB); err != nil {
-		return err
+	// MySQL/Postgres 开启迁移锁时，ensure 延迟到锁包装器取得锁后执行，避免并发建表冲突。
+	if !store.needsLock && target.change.command != "baseline" {
+		if err = store.ensure(ctx, sqlDB); err != nil {
+			return err
+		}
 	}
 	xlog.Jupiter().Info("sql migrate start", append(target.logFields(), zap.String("batch_id", target.batchID))...)
 	results, err := target.applyChange(ctx, sqlDB, provider, store)
@@ -604,16 +609,17 @@ func readSQLMigrationStatus(ctx context.Context, target *sqlMigrationTarget) ([]
 	if err != nil {
 		return nil, err
 	}
+	// 先校验表名等配置，再构建 Goose provider，避免非法表名提前传入 Goose。
+	store, err := newChecksumStore(target, dialect)
+	if err != nil {
+		return nil, err
+	}
 	provider, err := newSQLMigrationProvider(target, sqlDB, dialect, nil)
 	if err != nil {
 		return nil, err
 	}
 	// Provider.Status 会在首次访问时建表。只读取文件列表与已有的版本历史。
 	sources := provider.ListSources()
-	store, err := newChecksumStore(target, dialect)
-	if err != nil {
-		return nil, err
-	}
 	conn, err := sqlDB.Conn(ctx)
 	if err != nil {
 		return nil, err
@@ -751,7 +757,18 @@ func (target *sqlMigrationTarget) openDB() (*sql.DB, gorm.Dialector, error) {
 	return sqlDB, db.Dialector, nil
 }
 
-func openMySQLLockPool(dialector gorm.Dialector) (*sql.DB, error) {
+func (target *sqlMigrationTarget) lockPoolIfNeeded(sqlDB *sql.DB, dialector gorm.Dialector, dialect goose.Dialect) (*sql.DB, func(), error) {
+	if dialect == goose.DialectMySQL && target.opts.lock && sqlDB.Stats().MaxOpenConnections == 1 {
+		pool, err := openMySQLLockPool(dialector, target.config)
+		if err != nil {
+			return nil, nil, err
+		}
+		return pool, func() { _ = pool.Close() }, nil
+	}
+	return sqlDB, func() {}, nil
+}
+
+func openMySQLLockPool(dialector gorm.Dialector, config *Config) (*sql.DB, error) {
 	mysql, ok := dialector.(*gormmysql.Dialector)
 	if !ok || mysql == nil || mysql.Config == nil || mysql.Conn != nil || mysql.DSN == "" || mysql.DriverName == "" {
 		return nil, errors.New("mysql table locking with maxOpenConns=1 requires a connection pool that can be reopened from its DSN")
@@ -763,6 +780,15 @@ func openMySQLLockPool(dialector gorm.Dialector) (*sql.DB, error) {
 	}
 	// goose 持有一条迁移连接，同时从连接池获取另一条连接用于表锁和续约。
 	pool.SetMaxOpenConns(2)
+	pool.SetMaxIdleConns(2)
+	if config != nil {
+		if config.ConnMaxLifetime > 0 {
+			pool.SetConnMaxLifetime(config.ConnMaxLifetime)
+		}
+		if config.ConnMaxIdleTime > 0 {
+			pool.SetConnMaxIdleTime(config.ConnMaxIdleTime)
+		}
+	}
 	return pool, nil
 }
 
@@ -785,13 +811,13 @@ func newSQLMigrationProvider(target *sqlMigrationTarget, sqlDB *sql.DB, dialect 
 			if err != nil {
 				return nil, fmt.Errorf("create mysql migration locker: %w", err)
 			}
-			opts = append(opts, goose.WithLocker(locker))
+			opts = append(opts, goose.WithLocker(&migrationTableLocker{inner: locker, store: store}))
 		case goose.DialectPostgres:
 			locker, err := lock.NewPostgresSessionLocker(target.opts.postgresSessionLockerOptions...)
 			if err != nil {
 				return nil, fmt.Errorf("create postgres migration locker: %w", err)
 			}
-			opts = append(opts, goose.WithSessionLocker(locker))
+			opts = append(opts, goose.WithSessionLocker(&migrationSessionLocker{inner: locker, store: store}))
 		}
 	}
 	if store != nil {
@@ -799,6 +825,63 @@ func newSQLMigrationProvider(target *sqlMigrationTarget, sqlDB *sql.DB, dialect 
 		dialect = goose.DialectCustom
 	}
 	return goose.NewProvider(dialect, sqlDB, target.fsys, opts...)
+}
+
+// migrationUnlockTimeout 限制断开或取消后释放迁移锁的等待时间，避免永久阻塞。
+const migrationUnlockTimeout = 5 * time.Second
+
+// migrationTableLocker 包装 MySQL 表锁：持锁后标记 lockHeld 并初始化元数据保护表，解锁时附加超时保护。
+type migrationTableLocker struct {
+	inner lock.Locker
+	store *checksumStore
+}
+
+func (l *migrationTableLocker) Lock(ctx context.Context, db *sql.DB) error {
+	if err := l.inner.Lock(ctx, db); err != nil {
+		return err
+	}
+	l.store.lockHeld = true
+	if err := l.store.ensure(ctx, db); err != nil {
+		l.store.lockHeld = false
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
+		defer cancel()
+		return errors.Join(err, l.inner.Unlock(unlockCtx, db))
+	}
+	return nil
+}
+
+func (l *migrationTableLocker) Unlock(ctx context.Context, db *sql.DB) error {
+	defer func() { l.store.lockHeld = false }()
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
+	defer cancel()
+	return l.inner.Unlock(unlockCtx, db)
+}
+
+// migrationSessionLocker 包装 PostgreSQL 会话锁：持锁后标记 lockHeld 并初始化元数据保护表，解锁时附加超时保护。
+type migrationSessionLocker struct {
+	inner lock.SessionLocker
+	store *checksumStore
+}
+
+func (l *migrationSessionLocker) SessionLock(ctx context.Context, conn *sql.Conn) error {
+	if err := l.inner.SessionLock(ctx, conn); err != nil {
+		return err
+	}
+	l.store.lockHeld = true
+	if err := l.store.ensure(ctx, conn); err != nil {
+		l.store.lockHeld = false
+		unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
+		defer cancel()
+		return errors.Join(err, l.inner.SessionUnlock(unlockCtx, conn))
+	}
+	return nil
+}
+
+func (l *migrationSessionLocker) SessionUnlock(ctx context.Context, conn *sql.Conn) error {
+	defer func() { l.store.lockHeld = false }()
+	unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
+	defer cancel()
+	return l.inner.SessionUnlock(unlockCtx, conn)
 }
 
 func gooseDialect(driverName string) (goose.Dialect, error) {

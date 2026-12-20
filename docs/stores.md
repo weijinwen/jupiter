@@ -181,7 +181,7 @@ DROP TABLE `users`;
 | `migration:down-to <版本> <库名>` | 保留已应用的目标版本，撤销更高版本。传 0 表示全部撤销，仅适用于无基线的库。 |
 | `migration:baseline <版本> <库名>` | 为已有业务库登记截至该版本的全部文件及校验和，不执行文件中的 SQL。 |
 | `migration:version [库名...]` | 只读查询最高已应用版本，未初始化显示 0。 |
-| `migration:history [batch=<批次号>] [库名...]` | 只读查询各库的审计记录，按写入顺序倒序显示。可按批次号筛选。 |
+| `migration:history [batch=<批次号>] [limit=<N>] [库名...]` | 只读查询各库的审计记录，按写入顺序倒序显示（默认最近 200 条，`limit=0` 全量）。可按批次号筛选。 |
 
 `create`、`validate` 和 `lint` 自身不打开数据库连接。应用自行注册的初始化逻辑仍会执行。显式注册的 `fs.FS`（包括内嵌文件）可以校验、预览及执行，创建文件需在其源码目录进行。校验检查文件结构，具体 SQL 方言和执行权限仍需在目标环境验证。
 
@@ -195,8 +195,9 @@ DROP TABLE `users`;
 
 `migrationLint` 配置在对应的 `[jupiter.database.<name>]` 下，也可用 `gorm.WithSQLMigrationLint("block")` 覆盖。显式调用 `lint` 时始终扫描两个方向，`block` 遇到高风险返回非零。执行迁移时，`off` 跳过风险检查，`warn` 记录告警，`block` 额外拦截高风险操作。执行前只检查本次实际选中的方向和文件，Down 中的 DROP 不阻止正常升级。基线登记不执行文件。
 
-- 高风险包括 `DROP`、`TRUNCATE`、没有同层 `WHERE` 的 `DELETE` 或 `UPDATE`、MySQL 可执行注释。中风险包括 `ALTER` 和 `RENAME`。
-- 这是词法检查，不能判断条件是否恒真，也无法完整分析动态 SQL、存储过程、方言扩展和环境变量展开。检查通过后仍需核对实际影响。
+- 高风险包括 `DROP`、`TRUNCATE`、没有同层 `WHERE` 的 `DELETE` 或 `UPDATE`、MySQL 可执行注释、PostgreSQL `DO $$ ... $$` 匿名块内的高危语句与动态 `EXECUTE`。中风险包括 `ALTER` 和 `RENAME`。
+- 预检会明确拒绝 `-- +goose ENVSUB ON`，确保校验和与风险检查锁定真实执行的 SQL。
+- 这是词法检查，不能判断条件是否恒真，也无法完整分析所有动态 SQL、存储过程和方言扩展。检查通过后仍需核对实际影响。
 - 回滚预览按版本历史的实际逆序列出版本、文件名、风险和原始 Down 内容，保留 Goose 语句块，不展开环境变量。省略目标等同预览 `rollback`，指定目标等同预览 `down-to`。预览沿用校验和、基线、乱序和 Down 完整性检查，不加锁、不建表、不执行文件。正式操作会重新预检。请限制含业务 SQL 的预览输出的可见范围。
 
 #### 迁移中断与恢复
@@ -226,7 +227,7 @@ DROP TABLE `users`;
 
 #### 批次与审计
 
-写入命令自动维护 `<迁移历史表>_audit`（默认 `goose_db_version_audit`），除 `repair` 沿用原批次外，每次调用分配一个 `batch_id`，同一次 `run` 选中的多个库共用此编号。可将日志或 `history` 中的编号代入 `./app --config=config.toml migration:history batch=实际批次号 mysql postgres`，查看同次发布的各库结果。
+写入命令自动维护 `<迁移历史表>_audit`（默认 `goose_db_version_audit`），并自动为 `(batch_id)` 与 `(direction, status)` 创建索引以加速批次查询和基线检查。除 `repair` 沿用原批次外，每次调用分配一个 `batch_id`，同一次 `run` 选中的多个库共用此编号。可将日志或 `history` 中的编号代入 `./app --config=config.toml migration:history batch=实际批次号 mysql postgres`，查看同次发布的各库结果。`migration:history` 默认展示最近 200 条记录，可通过 `limit=<N>`（`limit=0` 不限制）或代码中的 `WriteSQLMigrationHistoryLimit` 调整。
 
 - 每条记录包含版本、文件、SHA-256、方向（`up` / `down` / `baseline` / `repair`）、结果、耗时、错误、主机、`pkg.AppVersion()` 以及 Unix 毫秒时间。成功耗时从准备执行或上次写完审计计至本次登记版本，包含框架开销。
 - 成功记录与版本和校验和共同写入。单个文件执行失败后，在独立的 5 秒时限内尝试记录失败，错误信息最多 4096 个字符。数据库不可写时返回审计错误和原错误。错误可能含业务信息，应限制审计表的读取权限。
@@ -234,7 +235,7 @@ DROP TABLE `users`;
 
 #### 已执行文件的校验和
 
-`migration:run` 自动创建 `<迁移历史表>_checksums`（默认 `goose_db_version_checksums`），通过 Goose 的连接记录版本号和原始文件字节的 SHA-256。新表需要建表权限。自定义历史表支持可选的 schema 前缀，名称使用字母、数字和下划线，表名部分最长 53 个字符。建议为 SQL 文件统一换行符，已发布版本需要变更时新增迁移文件。
+`migration:run` 自动创建 `<迁移历史表>_checksums`（默认 `goose_db_version_checksums`），通过 Goose 的连接记录版本号和原始文件字节的 SHA-256。新表需要建表权限。自定义历史表支持可选的 schema 前缀，各段需以英文字母开头，后续允许字母、数字和下划线，表名部分最长 53 个字符。建议为 SQL 文件统一换行符，已发布版本需要变更时新增迁移文件。
 
 - 旧版已执行记录没有原始校验和，预览显示 `unverified`，不会用当前文件补写历史校验和。
 - 预览和执行发现已执行文件缺失、校验和不符、孤立校验记录或默认禁止的低版本补跑时会返回错误。开启 `migrationAllowOutOfOrder` 后，预览将低版本补跑标为 `pending out-of-order`。

@@ -15,8 +15,10 @@
 package gorm
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	prome "github.com/weijinwen/jupiter/pkg/core/metric"
 	"github.com/weijinwen/jupiter/pkg/util/xretry"
@@ -37,7 +39,7 @@ func dial(name string, config *Config) *gorm.DB {
 
 	db, err := dialWithRetry(name, config, dsn)
 	if err != nil {
-		if config.OnDialError == "panic" {
+		if strings.EqualFold(config.OnDialError, "panic") {
 			xlog.Jupiter().Panic("dial database", xlog.FieldErr(err), xlog.FieldAddr(dsn.Addr), xlog.FieldName(name))
 		}
 		xlog.Jupiter().Error("dial database", xlog.FieldAddr(dsn.Addr), xlog.FieldErr(err), xlog.FieldName(name))
@@ -69,7 +71,7 @@ func dialWithRetry(name string, config *Config, dsn *DSN) (*gorm.DB, error) {
 		opened, openErr := open(config)
 		if openErr != nil {
 			if config.EnableMetric {
-				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".dial", dsn.Addr, openErr.Error()).Inc()
+				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".dial", dsn.Addr, getStatement(openErr.Error())).Inc()
 			}
 			return errors.New("dial nil: " + openErr.Error())
 		}
@@ -83,16 +85,25 @@ func dialWithRetry(name string, config *Config, dsn *DSN) (*gorm.DB, error) {
 		sql, err := opened.DB()
 		if err != nil {
 			if config.EnableMetric {
-				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".ping", dsn.Addr, err.Error()).Inc()
+				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".ping", dsn.Addr, getStatement(err.Error())).Inc()
 			}
 			return errors.New("db " + err.Error())
 		}
 
-		if err := sql.Ping(); err != nil {
+		pingCtx := context.Background()
+		var cancel context.CancelFunc
+		if config.DialTimeout > 0 {
+			pingCtx, cancel = context.WithTimeout(pingCtx, config.DialTimeout)
+		}
+		err = sql.PingContext(pingCtx)
+		if cancel != nil {
+			cancel()
+		}
+		if err != nil {
 			// 探测失败后关闭本次打开的连接，避免重试过程泄漏连接池
 			_ = sql.Close()
 			if config.EnableMetric {
-				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".ping", dsn.Addr, err.Error()).Inc()
+				prome.LibHandleCounter.WithLabelValues(prome.TypeDatabase, name+".ping", dsn.Addr, getStatement(err.Error())).Inc()
 			}
 			return errors.New("ping " + err.Error())
 		}

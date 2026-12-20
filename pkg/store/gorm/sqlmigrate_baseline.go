@@ -15,7 +15,12 @@ import (
 
 // baseline 不调用 Up，不解析或执行文件中的业务语句。与 Goose 使用同样的锁和版本表。
 func (s *checksumStore) baseline(ctx context.Context, db *sql.DB) error {
-	return s.withLockedConn(ctx, db, s.recordBaseline)
+	return s.withLockedConn(ctx, db, func(ctx context.Context, conn *sql.Conn) error {
+		prev := s.lockHeld
+		s.lockHeld = true
+		defer func() { s.lockHeld = prev }()
+		return s.recordBaseline(ctx, conn)
+	})
 }
 
 func (s *checksumStore) withLockedConn(ctx context.Context, db *sql.DB, run func(context.Context, *sql.Conn) error) (retErr error) {
@@ -35,7 +40,11 @@ func (s *checksumStore) withLockedConn(ctx context.Context, db *sql.DB, run func
 			if err := locker.SessionLock(ctx, conn); err != nil {
 				return err
 			}
-			defer func() { retErr = errors.Join(retErr, locker.SessionUnlock(context.WithoutCancel(ctx), conn)) }()
+			defer func() {
+				unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
+				defer cancel()
+				retErr = errors.Join(retErr, locker.SessionUnlock(unlockCtx, conn))
+			}()
 		case goose.DialectMySQL:
 			locker, err := lock.NewMySQLTableLocker(opts.mysqlLockerOptions...)
 			if err != nil {
@@ -44,13 +53,20 @@ func (s *checksumStore) withLockedConn(ctx context.Context, db *sql.DB, run func
 			if err := locker.Lock(ctx, db); err != nil {
 				return err
 			}
-			defer func() { retErr = errors.Join(retErr, locker.Unlock(context.WithoutCancel(ctx), db)) }()
+			defer func() {
+				unlockCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), migrationUnlockTimeout)
+				defer cancel()
+				retErr = errors.Join(retErr, locker.Unlock(unlockCtx, db))
+			}()
 		}
 	}
 	return run(ctx, conn)
 }
 
 func (s *checksumStore) recordBaseline(ctx context.Context, conn *sql.Conn) error {
+	if err := s.ensure(ctx, conn); err != nil {
+		return err
+	}
 	_, err := s.Store.ListMigrations(ctx, conn)
 	missing := isMissingMigrationTable(s.dialect, err)
 	if err != nil && !missing {

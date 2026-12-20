@@ -373,7 +373,7 @@ func TestSQLMigrationMySQLLockPoolUsesCachedConnection(t *testing.T) {
 	applicationPool, dialector, err := target.openDB()
 	require.NoError(t, err)
 	require.Same(t, cachedDialector, dialector)
-	migrationPool, err := openMySQLLockPool(dialector)
+	migrationPool, err := openMySQLLockPool(dialector, target.config)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = migrationPool.Close() })
 	assert.NotSame(t, applicationPool, migrationPool)
@@ -389,7 +389,7 @@ func TestSQLMigrationMySQLLockPoolUsesCachedConnection(t *testing.T) {
 	require.NoError(t, migrationPool.QueryRowContext(ctx, "SELECT count(*) FROM cached_database").Scan(&count))
 
 	cachedDialector.Conn = applicationPool
-	unreopenable, err := openMySQLLockPool(cachedDialector)
+	unreopenable, err := openMySQLLockPool(cachedDialector, nil)
 	require.ErrorContains(t, err, "can be reopened from its DSN")
 	require.Nil(t, unreopenable)
 }

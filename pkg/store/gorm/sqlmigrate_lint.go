@@ -60,6 +60,8 @@ func sqlRisks(sql string) []sqlRisk {
 	add := func(level, reason string) { result = append(result, sqlRisk{level, reason}) }
 	depth := 0
 	previous := ""
+	expectDoBody := false
+	expectDoLang := false
 	pending := map[int]string{}
 	finish := func(d int) {
 		if op := pending[d]; op != "" {
@@ -72,12 +74,15 @@ func sqlRisks(sql string) []sqlRisk {
 		switch {
 		case strings.HasPrefix(sql, "--"):
 			_, sql, _ = strings.Cut(sql, "\n")
+		case c == '#':
+			_, sql, _ = strings.Cut(sql, "\n")
 		case strings.HasPrefix(sql, "/*"):
 			if strings.HasPrefix(sql, "/*!") {
 				add("high", "executable comment")
 			}
 			_, sql, _ = strings.Cut(sql[2:], "*/")
 		case c == '\'' || c == '"' || c == 96 || c == '[':
+			allowBackslash := c == '\'' || c == '"'
 			if c == '[' {
 				c = ']'
 			}
@@ -85,6 +90,10 @@ func sqlRisks(sql string) []sqlRisk {
 			for len(sql) > 0 {
 				x := sql[0]
 				sql = sql[1:]
+				if allowBackslash && x == '\\' && len(sql) > 0 {
+					sql = sql[1:]
+					continue
+				}
 				if x == c {
 					if len(sql) > 0 && sql[0] == c {
 						sql = sql[1:]
@@ -95,7 +104,14 @@ func sqlRisks(sql string) []sqlRisk {
 			}
 		case c == '$':
 			if tag := dollarTag.FindString(sql); tag != "" {
-				_, sql, _ = strings.Cut(sql[len(tag):], tag)
+				body, rest, _ := strings.Cut(sql[len(tag):], tag)
+				sql = rest
+				if expectDoBody {
+					expectDoBody = false
+					expectDoLang = false
+					result = append(result, sqlRisks(body)...)
+					result = append(result, scanDoBlockExecute(body)...)
+				}
 			} else {
 				sql = sql[1:]
 			}
@@ -108,6 +124,8 @@ func sqlRisks(sql string) []sqlRisk {
 			sql = sql[1:]
 		case c == ';':
 			previous = ""
+			expectDoBody = false
+			expectDoLang = false
 			for d := range pending {
 				finish(d)
 			}
@@ -120,14 +138,29 @@ func sqlRisks(sql string) []sqlRisk {
 			}
 			word := strings.ToUpper(sql[:i])
 			sql = sql[i:]
+			if expectDoBody {
+				if expectDoLang {
+					expectDoLang = false
+				} else if word == "LANGUAGE" {
+					expectDoLang = true
+				} else {
+					expectDoBody = false
+				}
+			}
 			switch word {
+			case "DO":
+				if depth == 0 {
+					expectDoBody = true
+					expectDoLang = false
+				}
 			case "DROP", "TRUNCATE":
 				add("high", word)
 			case "ALTER", "RENAME":
 				add("medium", word)
 			case "DELETE", "UPDATE":
-				// 外键动作、锁定读和 UPSERT 不是全表更新。
-				if previous == "ON" || word == "UPDATE" && (previous == "FOR" || previous == "KEY" || previous == "DO") {
+				// 外键动作、触发器定义、锁定读和 UPSERT 不是全表更新。
+				if previous == "ON" || previous == "BEFORE" || previous == "AFTER" || previous == "OR" || previous == "OF" ||
+					word == "UPDATE" && (previous == "FOR" || previous == "KEY" || previous == "DO") {
 					break
 				}
 				finish(depth)
@@ -142,6 +175,55 @@ func sqlRisks(sql string) []sqlRisk {
 	}
 	for d := range pending {
 		finish(d)
+	}
+	return result
+}
+
+// scanDoBlockExecute 检查 PostgreSQL DO 匿名代码块内的动态 EXECUTE 语句。
+func scanDoBlockExecute(sql string) []sqlRisk {
+	var result []sqlRisk
+	for len(sql) > 0 {
+		c := sql[0]
+		switch {
+		case strings.HasPrefix(sql, "--"), c == '#':
+			_, sql, _ = strings.Cut(sql, "\n")
+		case strings.HasPrefix(sql, "/*"):
+			_, sql, _ = strings.Cut(sql[2:], "*/")
+		case c == '\'' || c == '"':
+			sql = sql[1:]
+			for len(sql) > 0 {
+				x := sql[0]
+				sql = sql[1:]
+				if x == '\\' && len(sql) > 0 {
+					sql = sql[1:]
+					continue
+				}
+				if x == c {
+					if len(sql) > 0 && sql[0] == c {
+						sql = sql[1:]
+						continue
+					}
+					break
+				}
+			}
+		case c == '$':
+			if tag := dollarTag.FindString(sql); tag != "" {
+				_, sql, _ = strings.Cut(sql[len(tag):], tag)
+			} else {
+				sql = sql[1:]
+			}
+		case isWord(c):
+			i := 1
+			for i < len(sql) && isWord(sql[i]) {
+				i++
+			}
+			if strings.ToUpper(sql[:i]) == "EXECUTE" {
+				result = append(result, sqlRisk{"high", "dynamic SQL in DO block"})
+			}
+			sql = sql[i:]
+		default:
+			sql = sql[1:]
+		}
 	}
 	return result
 }

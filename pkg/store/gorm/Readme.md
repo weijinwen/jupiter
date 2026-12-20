@@ -25,9 +25,9 @@
 GORM 组件的基本配置项如下：
 
 ```toml
-[database.mysql_example]
+[jupiter.database.mysql_example]
 # 数据库连接字符串
-dsn = "mysql://user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
+dsn = "user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
 # 是否启用调试模式
 debug = true
 # 连接池最大空闲连接数
@@ -36,66 +36,66 @@ maxIdleConns = 10
 maxOpenConns = 100
 # 连接最大生命周期
 connMaxLifetime = "300s"
+# 空闲连接最大存活时间（0 表示不限制）
+connMaxIdleTime = "60s"
+# 建连探活超时
+dialTimeout = "3s"
 # 慢查询阈值，0 表示不记录
 slowThreshold = "200ms"
-# 是否禁用外键约束
-disableForeignKeyConstraintWhenMigrating = false
+# 慢查询是否打印带参数的完整 SQL（自动按 UTF-8 边界截断）
+detailSql = false
+# 建连失败级别：panic（大小写不敏感）或其它值（记错误返回 nil）
+level = "panic"
+# 建连重试次数与等待时间
+retry = 2
+retryWaitTime = "200ms"
 ```
 
 ### 功能开关
 
-GORM 组件提供了多个功能开关，可以根据需要启用或禁用特定功能：
-
 ```toml
-[database.mysql_example]
+[jupiter.database.mysql_example]
 # 是否启用指标收集
 enableMetric = false
-# 是否启用链路追踪
-enableTrace = false
-# 是否启用访问日志
-enableAccessLog = false
-# 是否启用数据库日志
-enableDBLog = false
 ```
 
 ### 完整配置示例
 
 ```toml
-[database.mysql_example]
-dsn = "mysql://user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
+[jupiter.database.mysql_example]
+dsn = "user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
 debug = true
 maxIdleConns = 10
 maxOpenConns = 100
 connMaxLifetime = "300s"
+connMaxIdleTime = "60s"
+dialTimeout = "3s"
 slowThreshold = "200ms"
-disableForeignKeyConstraintWhenMigrating = false
+detailSql = false
+level = "panic"
+retry = 2
+retryWaitTime = "200ms"
 enableMetric = true
-enableTrace = true
-enableAccessLog = true
-enableDBLog = true
 ```
 
 ### 代码中使用配置
 
 ```go
-// 使用默认配置
-db := gorm.StdConfig("mysql_example").Build()
+// 使用默认配置（MustBuild 每次新建；MustSingleton 并发安全复用单例）
+db := gorm.StdConfig("mysql_example").MustBuild()
 
 // 使用自定义配置
-config := &gorm.Config{
-    DSN:                                  "mysql://user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local",
-    Debug:                                true,
-    MaxIdleConns:                         10,
-    MaxOpenConns:                         100,
-    ConnMaxLifetime:                      300 * time.Second,
-    SlowThreshold:                        200 * time.Millisecond,
-    DisableForeignKeyConstraintWhenMigrating: false,
-    EnableMetric:                         true,
-    EnableTrace:                          true,
-    EnableAccessLog:                      true,
-    EnableDBLog:                          true,
-}
-db := gorm.Build(config)
+config := gorm.DefaultConfig()
+config.DSN = "user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
+config.Debug = true
+config.MaxIdleConns = 10
+config.MaxOpenConns = 100
+config.ConnMaxLifetime = 300 * time.Second
+config.ConnMaxIdleTime = 60 * time.Second
+config.DialTimeout = 3 * time.Second
+config.SlowThreshold = 200 * time.Millisecond
+config.EnableMetric = true
+db := config.MustBuild()
 ```
 
 ## 快速入门
@@ -202,8 +202,8 @@ if err := gorm.AddSQLMigrations("mysql_example", os.DirFS("database")); err != n
 也可以不写注册代码，直接在数据库配置中设置 `migrationDir` 自动启用迁移，并可配置 `migrationTable`、`migrationLock`、`migrationVerbose`、`migrationAllowOutOfOrder`：
 
 ```toml
-[database.mysql_example]
-dsn = "mysql://user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
+[jupiter.database.mysql_example]
+dsn = "user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
 # 迁移目录（相对路径基于进程工作目录）
 migrationDir = "database"
 # 迁移历史表名，默认 goose_db_version
@@ -257,9 +257,9 @@ DROP TABLE `products`;
 
 文件生成使用 `migration:create <描述> <库名>`。指定版本升级、降级和接入已有库分别使用 `migration:up-to <版本> <库名>`、`migration:down-to <版本> <库名>`、`migration:baseline <版本> <库名>`。撤销最近一次迁移使用 `migration:rollback <库名>`。这五个命令均须指定单个数据库。降级会执行 Down，基线只登记版本和校验和，接入前需确认实际结构。
 
-使用 `migration:lint` 离线检查 SQL 风险，`migrationLint` 支持 `off`（默认）、`warn` 和 `block`。`migration:rollback-plan [版本] <库名>` 只读预览 Down。升级后新增 `_baseline` 和 `_dirty` 两张元数据表。遇到脏状态时应先停止并发发布，核查数据库并恢复到执行前状态，再按[恢复说明](../../../docs/stores.md#迁移中断与恢复)操作。
+使用 `migration:lint` 离线检查 SQL 风险，`migrationLint` 支持 `off`（默认）、`warn` 和 `block`。预检会拒绝 `-- +goose ENVSUB ON`，保障校验和与风险检查覆盖真实 SQL。`migration:rollback-plan [版本] <库名>` 只读预览 Down。升级后新增 `_baseline` 和 `_dirty` 两张元数据表。遇到脏状态时应先停止并发发布，核查数据库并恢复到执行前状态，再按[恢复说明](../../../docs/stores.md#迁移中断与恢复)操作。
 
-写入命令使用 `<迁移历史表>_audit` 记录执行批次及结果。可通过 `migration:history batch=<批次号>` 跨库查询，详见[迁移命令、基线保护与批次审计](../../../docs/stores.md#迁移命令)。
+写入命令使用 `<迁移历史表>_audit` 记录执行批次及结果（自动创建 `(batch_id)` 与 `(direction, status)` 索引）。可通过 `migration:history batch=<批次号>` 跨库查询；普通历史查询默认返回最近 200 条，支持 `limit=<N>`（`limit=0` 全量）。详见[迁移命令、基线保护与批次审计](../../../docs/stores.md#迁移命令)。
 
 - 已执行的版本记录在 `goose_db_version` 表（或 `migrationTable` 指定表），再次执行会自动跳过。
 - 文件内支持多条语句，goose 会自动拆分；支持 `-- +goose NO TRANSACTION`、`StatementBegin/StatementEnd` 等注解。
@@ -275,8 +275,8 @@ DROP TABLE `products`;
 ### MySQL 配置示例
 
 ```toml
-[database.mysql_example]
-dsn = "mysql://user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
+[jupiter.database.mysql_example]
+dsn = "user:password@tcp(localhost:3306)/dbname?charset=utf8mb4&parseTime=True&loc=Local"
 debug = true
 maxIdleConns = 10
 maxOpenConns = 100
@@ -286,7 +286,7 @@ connMaxLifetime = "300s"
 ### PostgreSQL 配置示例
 
 ```toml
-[database.postgres_example]
+[jupiter.database.postgres_example]
 dsn = "postgres://user:password@localhost:5432/dbname?sslmode=disable"
 debug = true
 maxIdleConns = 10

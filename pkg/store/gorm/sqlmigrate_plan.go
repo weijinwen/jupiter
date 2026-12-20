@@ -28,6 +28,9 @@ type checksumStore struct {
 	remaining       []migrationFile
 	armed           bool
 	protectionReady bool
+	needsLock       bool
+	lockHeld        bool
+	skipFirstList   bool
 }
 
 // 触发器可以静默忽略写入。要求每次元数据变更恰好影响一行，否则回滚当前事务。
@@ -52,7 +55,7 @@ func newChecksumStore(t *sqlMigrationTarget, dialect goose.Dialect) (*checksumSt
 	name := cmp.Or(t.opts.tableName, goose.DefaultTablename)
 	parts := strings.Split(name, ".")
 	for _, part := range parts {
-		if part == "" || !migrationName.MatchString("t"+part) {
+		if part == "" || !migrationName.MatchString(part) {
 			return nil, fmt.Errorf("invalid migration table %q", name)
 		}
 	}
@@ -222,6 +225,14 @@ func (s *checksumStore) check(ctx context.Context, db database.DBTxConn, history
 
 // 在 Goose 取得迁移锁后也会再次检查版本，防止并发发布绕开预检。
 func (s *checksumStore) ListMigrations(ctx context.Context, db database.DBTxConn) ([]*database.ListMigrationsResult, error) {
+	// Goose Up/UpTo 会先无锁调用 HasPending 触发 ListMigrations；此处只读返回，避免未持锁时抢写 _dirty。
+	if s.needsLock && !s.lockHeld {
+		return s.Store.ListMigrations(ctx, db)
+	}
+	if !s.needsLock && s.skipFirstList {
+		s.skipFirstList = false
+		return s.Store.ListMigrations(ctx, db)
+	}
 	history, err := s.Store.ListMigrations(ctx, db)
 	if err != nil {
 		return nil, err

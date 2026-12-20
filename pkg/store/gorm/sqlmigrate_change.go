@@ -87,12 +87,31 @@ func runMigrationAction(ctx context.Context, w io.Writer, action string, args []
 		}
 		return RepairSQLMigration(ctx, args[2], int64(version), args[1])
 	case "history":
-		if len(args) > 0 {
+		var batchID string
+		hasBatch := false
+		limit := defaultMigrationHistoryLimit
+		for len(args) > 0 {
 			if id, ok := strings.CutPrefix(args[0], "batch="); ok {
-				return WriteSQLMigrationBatch(ctx, w, id, args[1:]...)
+				batchID = id
+				hasBatch = true
+				args = args[1:]
+				continue
 			}
+			if rawLimit, ok := strings.CutPrefix(args[0], "limit="); ok {
+				parsed, err := strconv.Atoi(rawLimit)
+				if err != nil || parsed < 0 {
+					return fmt.Errorf("invalid migration history limit %q", rawLimit)
+				}
+				limit = parsed
+				args = args[1:]
+				continue
+			}
+			break
 		}
-		return WriteSQLMigrationHistory(ctx, w, args...)
+		if hasBatch {
+			return WriteSQLMigrationBatch(ctx, w, batchID, args...)
+		}
+		return WriteSQLMigrationHistoryLimit(ctx, w, limit, args...)
 	case "version":
 		return WriteSQLMigrationVersion(ctx, w, args...)
 	case "rollback":

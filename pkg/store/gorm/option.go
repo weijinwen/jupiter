@@ -17,11 +17,12 @@ package gorm
 import (
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
-	"github.com/spf13/cast"
 	cfg "github.com/weijinwen/jupiter/pkg/conf"
 	"github.com/weijinwen/jupiter/pkg/core/constant"
+	"github.com/weijinwen/jupiter/pkg/core/hooks"
 	"github.com/weijinwen/jupiter/pkg/core/singleton"
 	"github.com/weijinwen/jupiter/pkg/util/xdebug"
 	"github.com/weijinwen/jupiter/pkg/xlog"
@@ -47,7 +48,7 @@ func stdConfigWithError(name string) (*Config, error) {
 	}
 
 	if xdebug.IsDevelopmentMode() {
-		xdebug.PrettyJsonPrint(key, config)
+		xdebug.PrettyJsonPrint(key, config.sanitized())
 	}
 	return config, nil
 }
@@ -72,17 +73,24 @@ func RawConfig(key string) *Config {
 	}
 
 	if xdebug.IsDevelopmentMode() {
-		xdebug.PrettyJsonPrint(key, config)
+		xdebug.PrettyJsonPrint(key, config.sanitized())
 	}
 
 	return config
+}
+
+// sanitized 返回脱敏后的配置副本，避免在日志中暴露 DSN 密码。
+func (config *Config) sanitized() *Config {
+	copied := *config
+	copied.DSN = sanitizeDSN(copied.DSN)
+	return &copied
 }
 
 // Config options
 type Config struct {
 	Name string
 	// DSN地址:
-	// MySQL: mysql://root:secret@tcp(127.0.0.1:3307)/mysql?timeout=20s&readTimeout=20s
+	// MySQL: root:secret@tcp(127.0.0.1:3307)/mysql?timeout=20s&readTimeout=20s
 	// PostgreSQL: postgres://user:password@host:port/dbname?sslmode=disable
 	// SQLite: file:data.db?cache=shared、:memory:、data.db 或 sqlite://data.db
 	DSN string `json:"dsn" toml:"dsn"`
@@ -94,15 +102,16 @@ type Config struct {
 	MaxOpenConns int `json:"maxOpenConns" toml:"maxOpenConns"`
 	// 连接的最大存活时间
 	ConnMaxLifetime time.Duration `json:"connMaxLifetime" toml:"connMaxLifetime"`
+	// 空闲连接最大存活时间
+	ConnMaxIdleTime time.Duration `json:"connMaxIdleTime" toml:"connMaxIdleTime"`
 	// 创建连接的错误级别，=panic时，如果创建失败，立即panic
 	OnDialError string `json:"level" toml:"level"`
 	// 慢日志阈值
 	SlowThreshold time.Duration `json:"slowThreshold" toml:"slowThreshold"`
 	// 拨超时时间
 	DialTimeout time.Duration `json:"dialTimeout" toml:"dialTimeout"`
-	// 自动使用影子表
+	// Deprecated: 当前版本未生效，保留字段仅作向后兼容。
 	AutoShadowTable bool `json:"autoShadowTable" toml:"autoShadowTable"`
-	raw             any
 	// 记录错误sql时,是否打印包含参数的完整sql语句
 	// select * from aid = ?;
 	// select * from aid = 288016;
@@ -136,14 +145,13 @@ func DefaultConfig() *Config {
 		Debug:           false,
 		MaxIdleConns:    10,
 		MaxOpenConns:    100,
-		ConnMaxLifetime: cast.ToDuration("300s"),
+		ConnMaxLifetime: 300 * time.Second,
 		OnDialError:     "panic",
-		SlowThreshold:   cast.ToDuration("500ms"),
-		DialTimeout:     cast.ToDuration("3s"),
+		SlowThreshold:   500 * time.Millisecond,
+		DialTimeout:     3 * time.Second,
 		AutoShadowTable: false,
-		raw:             nil,
 		Retry:           2,
-		RetryWaitTime:   cast.ToDuration("200ms"),
+		RetryWaitTime:   200 * time.Millisecond,
 		EnableMetric:    false,
 	}
 }
@@ -158,30 +166,68 @@ func (config *Config) MustBuild() *gorm.DB {
 	return dial(config.Name, config)
 }
 
+var singletonMu sync.Mutex
+
+func (config *Config) singletonKey() string {
+	if config.Name == "" {
+		return "default"
+	}
+	return config.Name
+}
+
+func registerDBCloseHook(db *gorm.DB) {
+	if db == nil {
+		return
+	}
+	sqlDB, err := db.DB()
+	if err != nil || sqlDB == nil {
+		return
+	}
+	hooks.Register(hooks.Stage_AfterStop, func() {
+		_ = sqlDB.Close()
+	})
+}
+
 func (config *Config) MustSingleton() *gorm.DB {
-	if val, ok := singleton.Load(constant.ModuleStoreGorm, config.Name); ok && val != nil {
+	key := config.singletonKey()
+	if val, ok := singleton.Load(constant.ModuleStoreGorm, key); ok && val != nil {
 		return val.(*gorm.DB)
 	}
 
-	db := dial(config.Name, config)
+	singletonMu.Lock()
+	defer singletonMu.Unlock()
+	if val, ok := singleton.Load(constant.ModuleStoreGorm, key); ok && val != nil {
+		return val.(*gorm.DB)
+	}
+
+	db := dial(key, config)
 	if db != nil {
-		singleton.Store(constant.ModuleStoreGorm, config.Name, db)
+		singleton.Store(constant.ModuleStoreGorm, key, db)
+		registerDBCloseHook(db)
 	}
 	return db
 }
 
 // singletonWithError 获取或创建数据库单例，失败时返回 error 而不是 panic。
 func (config *Config) singletonWithError() (*gorm.DB, error) {
-	if val, ok := singleton.Load(constant.ModuleStoreGorm, config.Name); ok && val != nil {
+	key := config.singletonKey()
+	if val, ok := singleton.Load(constant.ModuleStoreGorm, key); ok && val != nil {
 		return val.(*gorm.DB), nil
 	}
 
-	db, err := dialWithError(config.Name, config)
+	singletonMu.Lock()
+	defer singletonMu.Unlock()
+	if val, ok := singleton.Load(constant.ModuleStoreGorm, key); ok && val != nil {
+		return val.(*gorm.DB), nil
+	}
+
+	db, err := dialWithError(key, config)
 	if err != nil {
 		return nil, err
 	}
 	if db != nil {
-		singleton.Store(constant.ModuleStoreGorm, config.Name, db)
+		singleton.Store(constant.ModuleStoreGorm, key, db)
+		registerDBCloseHook(db)
 	}
 	return db, nil
 }

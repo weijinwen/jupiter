@@ -316,10 +316,10 @@ func ConfigKey(key ...string) string {
 
 不同组件对“配置键不存在”的处理不一致：
 
-- **静默回落默认值**：`xgin.RawConfig`、`xhertz.RawConfig` 对 `ErrInvalidKey` 不报错，直接使用 `DefaultConfig()`；`governor.RawConfig` 在 `conf.Get(key) == nil` 时返回默认配置；`xlog.RawConfig` 通过 `UnmarshalWithExpect` 在失败时返回预期默认配置；`redis.RawConfig`、`resty.RawConfig` 忽略 `ErrInvalidKey` 回落默认值（仅格式解析失败时 panic，且因默认 `addr` 为空会在 `Build()` 返回错误）；`xfreecache/v2`、`xgolanglru` 的 `StdConfig` 在缺键时打 warn 并返回默认配置。
-- **panic**：`gorm`、`meilisearch`、`elasticsearch` 的 `RawConfig` 在 `UnmarshalKey` 返回错误（包括配置节不存在）时直接 panic。
+- **静默回落默认值**：`xgin.RawConfig`、`xhertz.RawConfig` 对 `ErrInvalidKey` 不报错，直接使用 `DefaultConfig()`；`governor.RawConfig` 在 `conf.Get(key) == nil` 时返回默认配置；`xlog.RawConfig` 通过 `UnmarshalWithExpect` 在失败时返回预期默认配置；`redis.RawConfig`、`resty.RawConfig`、`gorm.RawConfig` 忽略 `ErrInvalidKey` 回落默认值（仅格式解析失败时 panic；`redis`/`resty` 因默认 `addr` 为空会在 `Build()` 返回错误，`gorm` 因默认 `dsn` 为空会在 `MustBuild()`/`MustSingleton()` panic）；`xfreecache/v2`、`xgolanglru` 的 `StdConfig` 在缺键时打 warn 并返回默认配置。
+- **panic**：`meilisearch`、`elasticsearch` 的 `RawConfig` 在 `UnmarshalKey` 返回错误（包括配置节不存在）时直接 panic。
 
-因此，在配置文件中漏写 `jupiter.` 前缀时：xgin/xhertz/governor/xlog 会悄悄使用默认值，redis/resty 会在 `Build()` 时因 `addr` 为空报错，而 gorm/meilisearch/elasticsearch 会在构建配置时 panic。排查配置不生效时，先确认配置文件表头与组件实际查找的键一致。
+因此，在配置文件中漏写 `jupiter.` 前缀时：xgin/xhertz/governor/xlog 会悄悄使用默认值，redis/resty 会在 `Build()` 时因 `addr` 为空报错，gorm 会在 `MustBuild()`/`MustSingleton()` 时因 `dsn` 为空 panic，而 meilisearch/elasticsearch 会在构建配置时 panic。排查配置不生效时，先确认配置文件表头与组件实际查找的键一致。
 
 ### 键名用 camelCase
 
@@ -430,11 +430,12 @@ if err != nil {
 | `maxIdleConns` | int | 10 | 最大空闲连接数 |
 | `maxOpenConns` | int | 100 | 最大活动连接数 |
 | `connMaxLifetime` | duration | 300s | 连接最大存活时间 |
-| `level` | string | "panic" | 建连失败级别（字段为 `OnDialError`，toml tag 为 `level`；当前实现失败时均 panic） |
+| `connMaxIdleTime` | duration | 0 | 空闲连接最大存活时间（0 表示不限制） |
+| `level` | string | "panic" | 建连失败级别（字段为 `OnDialError`，toml tag 为 `level`，大小写不敏感；为 `"panic"` 时 panic，否则记错误并返回 `nil`） |
 | `slowThreshold` | duration | 500ms | 慢查询阈值 |
-| `dialTimeout` | duration | 3s | 字段存在，当前未使用 |
-| `autoShadowTable` | bool | false | 字段存在，当前未使用 |
-| `detailSql` | bool | false | 慢查询日志是否打印带参数的完整 SQL |
+| `dialTimeout` | duration | 3s | 建连探活 `PingContext` 超时 |
+| `autoShadowTable` | bool | false | Deprecated：字段保留仅作向后兼容，当前未生效 |
+| `detailSql` | bool | false | 慢查询日志是否打印带参数的完整 SQL（单参数 256B、整条 4096B 按 UTF-8 边界截断） |
 | `retry` | int | 2 | 重试次数 |
 | `retryWaitTime` | duration | 200ms | 重试等待时间 |
 | `enableMetric` | bool | false | 是否启用指标收集 |
@@ -448,6 +449,7 @@ debug = true
 maxIdleConns = 10
 maxOpenConns = 100
 connMaxLifetime = "300s"
+connMaxIdleTime = "60s"
 slowThreshold = "200ms"
 detailSql = false
 level = "panic"
@@ -459,7 +461,7 @@ enableMetric = true
 代码示例：
 
 ```go
-// 从配置构建（配置节缺失会 panic；MustSingleton 会缓存单例）
+// 从配置构建（缺键回落默认值，默认 dsn 为空会在 MustBuild/MustSingleton 时 panic；MustSingleton 并发安全缓存单例并在 Stage_AfterStop 注册关闭）
 db := gorm.StdConfig("mysql_example").MustBuild()
 db2 := gorm.StdConfig("mysql_example").MustSingleton()
 

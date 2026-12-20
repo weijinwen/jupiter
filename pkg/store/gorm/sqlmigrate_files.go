@@ -29,10 +29,15 @@ const migrationTemplate = `-- +goose Up
 var migrationName = regexp.MustCompile(`^[a-zA-Z][a-zA-Z0-9_]*$`)
 var createMu sync.Mutex
 
+const maxMigrationDescriptionLen = 128
+
 // CreateSQLMigration 在 migrationDir 中独占创建文件，不连接数据库。
 func CreateSQLMigration(name, description string) (string, error) {
 	if !migrationName.MatchString(description) {
 		return "", errors.New("expected a migration name like create_users")
+	}
+	if len(description) > maxMigrationDescriptionLen {
+		return "", fmt.Errorf("migration name too long (max %d characters)", maxMigrationDescriptionLen)
 	}
 	if _, ok := sqlMigrations.get(name); ok {
 		return "", fmt.Errorf("%s uses an explicit filesystem; create files in its source directory", name)
@@ -66,19 +71,30 @@ func CreateSQLMigration(name, description string) (string, error) {
 		}
 		used[prefix] = true
 	}
-	for used[stamp.Format("20060102150405")] {
-		stamp = stamp.Add(time.Second)
+	const maxCreateRetries = 10
+	for range maxCreateRetries {
+		for used[stamp.Format("20060102150405")] {
+			stamp = stamp.Add(time.Second)
+		}
+		version := stamp.Format("20060102150405")
+		path := filepath.Join(dir, version+"_"+description+".sql")
+		f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
+		if errors.Is(err, os.ErrExist) {
+			// 跨进程同秒撞名时递增时间戳重试。
+			used[version] = true
+			stamp = stamp.Add(time.Second)
+			continue
+		}
+		if err != nil {
+			return "", err
+		}
+		_, writeErr := f.WriteString(migrationTemplate)
+		if err := errors.Join(writeErr, f.Close()); err != nil {
+			return "", err
+		}
+		return path, nil
 	}
-	path := filepath.Join(dir, stamp.Format("20060102150405")+"_"+description+".sql")
-	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
-	if err != nil {
-		return "", err
-	}
-	_, writeErr := f.WriteString(migrationTemplate)
-	if err := errors.Join(writeErr, f.Close()); err != nil {
-		return "", err
-	}
-	return path, nil
+	return "", fmt.Errorf("failed to create unique migration file for %s after %d retries", description, maxCreateRetries)
 }
 
 type migrationFile struct {
@@ -88,20 +104,69 @@ type migrationFile struct {
 	checksum string
 }
 
+// stripLineComments 剥离单行内不在引号字符串中的 -- / # / /* ... */ 注释，并维护跨行块注释与引号状态。
+func stripLineComments(line string, inBlock *bool, quote *byte) string {
+	var b strings.Builder
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if *inBlock {
+			if c == '*' && i+1 < len(line) && line[i+1] == '/' {
+				*inBlock = false
+				i++
+				b.WriteByte(' ')
+			}
+			continue
+		}
+		if *quote != 0 {
+			b.WriteByte(c)
+			if c == '\\' && i+1 < len(line) {
+				i++
+				b.WriteByte(line[i])
+				continue
+			}
+			if c == *quote {
+				if i+1 < len(line) && line[i+1] == *quote {
+					i++
+					b.WriteByte(line[i])
+					continue
+				}
+				*quote = 0
+			}
+			continue
+		}
+		if c == '-' && i+1 < len(line) && line[i+1] == '-' {
+			break
+		}
+		if c == '#' {
+			break
+		}
+		if c == '/' && i+1 < len(line) && line[i+1] == '*' {
+			*inBlock = true
+			i++
+			b.WriteByte(' ')
+			continue
+		}
+		if c == '\'' || c == '"' {
+			*quote = c
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
 // 预检 Goose 文件结构。SQL 语义由目标数据库判定。
 func validateDirectives(data []byte) error {
 	up, down, block, hasSQL := false, false, false, false
 	pending := false
+	inBlockComment := false
+	var quote byte
 	for line := range strings.Lines(string(data)) {
-		if strings.HasPrefix(strings.TrimSpace(line), "-- +goose") && (strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t")) {
-			return errors.New("goose directive must start in column one")
-		}
-		line = strings.TrimSpace(line)
-		if line == "" {
-			continue
-		}
-		if strings.HasPrefix(line, "-- +goose") {
-			tag := strings.TrimSpace(strings.TrimPrefix(line, "-- +goose"))
+		trimmed := strings.TrimSpace(line)
+		if !inBlockComment && quote == 0 && strings.HasPrefix(trimmed, "-- +goose") {
+			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
+				return errors.New("goose directive must start in column one")
+			}
+			tag := strings.TrimSpace(strings.TrimPrefix(trimmed, "-- +goose"))
 			switch strings.ToLower(tag) {
 			case "up":
 				if up {
@@ -123,13 +188,26 @@ func validateDirectives(data []byte) error {
 					return errors.New("unmatched StatementEnd")
 				}
 				block = false
-			case "no transaction", "envsub on", "envsub off":
+				quote = 0
+			case "no transaction", "envsub off":
+			case "envsub on":
+				return errors.New(`unsupported goose directive "ENVSUB ON": environment variable substitution is disabled for migration integrity`)
 			default:
 				return fmt.Errorf("unknown goose directive %q", tag)
 			}
 			continue
 		}
-		if strings.HasPrefix(line, "--") {
+		if block {
+			if !up {
+				return errors.New("SQL before -- +goose Up")
+			}
+			if !down && trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+				hasSQL = true
+			}
+			continue
+		}
+		cleaned := strings.TrimSpace(stripLineComments(line, &inBlockComment, &quote))
+		if cleaned == "" {
 			continue
 		}
 		if !up {
@@ -138,17 +216,7 @@ func validateDirectives(data []byte) error {
 		if !down {
 			hasSQL = true
 		}
-		if !block {
-			// 与 Goose 一样，以行末分号（可跟行注释）分隔普通语句。
-			last := ""
-			for field := range strings.FieldsSeq(line) {
-				if strings.HasPrefix(field, "--") {
-					break
-				}
-				last = field
-			}
-			pending = !strings.HasSuffix(last, ";")
-		}
+		pending = !strings.HasSuffix(cleaned, ";")
 	}
 	if !up || !hasSQL {
 		return errors.New("missing or empty -- +goose Up")

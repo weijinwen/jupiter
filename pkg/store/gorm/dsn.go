@@ -82,11 +82,40 @@ func isMySQLDSN(lower string) bool {
 		strings.HasPrefix(lower, "tcp(") || strings.HasPrefix(lower, "unix(") {
 		return true
 	}
-	// 无协议前缀的 MySQL 形式：user:pass@/dbname（@ 后紧跟 /）
-	if idx := strings.Index(lower, "@"); idx >= 0 {
-		return strings.HasPrefix(lower[idx+1:], "/")
+	// 无协议前缀的 MySQL 形式：user:pass@/dbname（@ 后紧跟 /）；排除本地 SQLite 文件路径（如 /tmp/user@/app.db）。
+	if idx := strings.Index(lower, "@"); idx >= 0 && strings.HasPrefix(lower[idx+1:], "/") {
+		if (strings.HasPrefix(lower, "/") || strings.HasPrefix(lower, "./") || strings.HasPrefix(lower, "../")) &&
+			hasSQLiteSuffix(lower) {
+			return false
+		}
+		return true
 	}
 	return false
+}
+
+func hasSQLiteSuffix(lower string) bool {
+	base, _, _ := strings.Cut(lower, "?")
+	return strings.HasSuffix(base, ".db") || strings.HasSuffix(base, ".db3") ||
+		strings.HasSuffix(base, ".sqlite") || strings.HasSuffix(base, ".sqlite3")
+}
+
+// findMySQLDBSlash 定位 MySQL DSN 中分隔网络部分与库名的 '/'，跳过查询参数值中的 '/'（如 loc=Asia/Shanghai）。
+func findMySQLDBSlash(dsn string) int {
+	for i := len(dsn) - 1; i >= 0; i-- {
+		if dsn[i] != '/' {
+			continue
+		}
+		if i == 0 || dsn[i-1] != ')' {
+			if qIdx := strings.LastIndexByte(dsn[:i], '?'); qIdx >= 0 {
+				atIdx := strings.LastIndexByte(dsn[:i], '@')
+				if qIdx > atIdx && strings.IndexByte(dsn[:qIdx], '/') >= 0 {
+					continue
+				}
+			}
+		}
+		return i
+	}
+	return -1
 }
 
 // isPostgresKeywordDSN 判断是否为 libpq 关键字形式 DSN，例如 host=localhost user=gorm dbname=gorm。
@@ -122,65 +151,61 @@ func parseMySQLDSN(dsn string) (cfg *DSN, err error) {
 	cfg = new(DSN)
 
 	// [user[:password]@][net[(addr)]]/dbname[?param1=value1&paramN=valueN]
-	// Find the last '/' (since the password or the net addr might contain a '/')
+	// Find the '/' separating network/address and dbname (skipping '/' in query params like loc=Asia/Shanghai).
 	foundSlash := false
-	for i := len(dsn) - 1; i >= 0; i-- {
-		if dsn[i] == '/' {
-			foundSlash = true
-			var j, k int
+	if i := findMySQLDBSlash(dsn); i >= 0 {
+		foundSlash = true
+		var j, k int
 
-			// left part is empty if i <= 0
-			if i > 0 {
-				// [username[:password]@][protocol[(address)]]
-				// Find the last '@' in dsn[:i]
-				for j = i; j >= 0; j-- {
-					if dsn[j] == '@' {
-						// username[:password]
-						// Find the first ':' in dsn[:j]
-						for k = 0; k < j; k++ {
-							if dsn[k] == ':' {
-								cfg.Password = dsn[k+1 : j]
-								break
-							}
+		// left part is empty if i <= 0
+		if i > 0 {
+			// [username[:password]@][protocol[(address)]]
+			// Find the last '@' in dsn[:i]
+			for j = i; j >= 0; j-- {
+				if dsn[j] == '@' {
+					// username[:password]
+					// Find the first ':' in dsn[:j]
+					for k = 0; k < j; k++ {
+						if dsn[k] == ':' {
+							cfg.Password = dsn[k+1 : j]
+							break
 						}
-						cfg.User = dsn[:k]
-
-						break
 					}
-				}
+					cfg.User = dsn[:k]
 
-				// [protocol[(address)]]
-				// Find the first '(' in dsn[j+1:i]
-				for k = j + 1; k < i; k++ {
-					if dsn[k] == '(' {
-						// dsn[i-1] must be == ')' if an address is specified
-						if dsn[i-1] != ')' {
-							if strings.ContainsRune(dsn[k+1:i], ')') {
-								return nil, errInvalidDSNUnescaped
-							}
-							return nil, errInvalidDSNAddr
-						}
-						cfg.Addr = dsn[k+1 : i-1]
-						break
-					}
-				}
-				cfg.Net = dsn[j+1 : k]
-			}
-
-			// dbname[?param1=value1&...&paramN=valueN]
-			// Find the first '?' in dsn[i+1:]
-			for j = i + 1; j < len(dsn); j++ {
-				if dsn[j] == '?' {
-					if err = parseDSNParams(cfg, dsn[j+1:]); err != nil {
-						return
-					}
 					break
 				}
 			}
-			cfg.DBName = dsn[i+1 : j]
 
-			break
+			// [protocol[(address)]]
+			// Find the first '(' in dsn[j+1:i]
+			for k = j + 1; k < i; k++ {
+				if dsn[k] == '(' {
+					// dsn[i-1] must be == ')' if an address is specified
+					if dsn[i-1] != ')' {
+						if strings.ContainsRune(dsn[k+1:i], ')') {
+							return nil, errInvalidDSNUnescaped
+						}
+						return nil, errInvalidDSNAddr
+					}
+					cfg.Addr = dsn[k+1 : i-1]
+					break
+				}
+			}
+			cfg.Net = dsn[j+1 : k]
 		}
+
+		// dbname[?param1=value1&...&paramN=valueN]
+		// Find the first '?' in dsn[i+1:]
+		for j = i + 1; j < len(dsn); j++ {
+			if dsn[j] == '?' {
+				if err = parseDSNParams(cfg, dsn[j+1:]); err != nil {
+					return
+				}
+				break
+			}
+		}
+		cfg.DBName = dsn[i+1 : j]
 	}
 	if !foundSlash && len(dsn) > 0 {
 		return nil, errInvalidDSNNoSlash
@@ -234,14 +259,14 @@ func parsePostgresDSN(dsn string) (cfg *DSN, err error) {
 		return cfg, nil
 	}
 
-	// 关键字形式：host=localhost user=gorm password=... dbname=gorm port=5432 sslmode=disable
-	for _, field := range strings.Fields(dsn) {
+	// 关键字形式：host=localhost user=gorm password='my pass' dbname=gorm port=5432 sslmode=disable
+	for _, field := range splitPostgresKeywordFields(dsn) {
 		key, value, ok := strings.Cut(field, "=")
 		if !ok {
 			continue
 		}
 		key = strings.ToLower(key)
-		value = strings.Trim(value, "'\"")
+		value = unquotePostgresValue(value)
 		switch key {
 		case "host":
 			cfg.Addr = value
@@ -258,6 +283,130 @@ func parsePostgresDSN(dsn string) (cfg *DSN, err error) {
 	return cfg, nil
 }
 
+// splitPostgresKeywordFields 按空白切分 libpq 关键字 DSN，支持单/双引号包裹的含空格值与转义。
+func splitPostgresKeywordFields(dsn string) []string {
+	var fields []string
+	var quote byte
+	start := -1
+	for i := 0; i < len(dsn); i++ {
+		c := dsn[i]
+		if quote != 0 {
+			if c == '\\' && i+1 < len(dsn) {
+				i++
+				continue
+			}
+			if c == quote {
+				if i+1 < len(dsn) && dsn[i+1] == quote {
+					i++
+					continue
+				}
+				quote = 0
+			}
+			continue
+		}
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			if start >= 0 {
+				fields = append(fields, dsn[start:i])
+				start = -1
+			}
+			continue
+		}
+		if start < 0 {
+			start = i
+		}
+		if c == '\'' || c == '"' {
+			quote = c
+		}
+	}
+	if start >= 0 {
+		fields = append(fields, dsn[start:])
+	}
+	return fields
+}
+
+func unquotePostgresValue(v string) string {
+	if len(v) < 2 {
+		return v
+	}
+	q := v[0]
+	if (q != '\'' && q != '"') || v[len(v)-1] != q {
+		return v
+	}
+	inner := v[1 : len(v)-1]
+	var b strings.Builder
+	b.Grow(len(inner))
+	for i := 0; i < len(inner); i++ {
+		c := inner[i]
+		if c == '\\' && i+1 < len(inner) {
+			i++
+			b.WriteByte(inner[i])
+			continue
+		}
+		if c == q && i+1 < len(inner) && inner[i+1] == q {
+			i++
+			b.WriteByte(q)
+			continue
+		}
+		b.WriteByte(c)
+	}
+	return b.String()
+}
+
+// trimSQLitePrefix 大小写不敏感地去掉自定义的 sqlite:// / sqlite3:// 前缀。
+func trimSQLitePrefix(dsn string) string {
+	lower := strings.ToLower(dsn)
+	switch {
+	case strings.HasPrefix(lower, "sqlite3://"):
+		return dsn[len("sqlite3://"):]
+	case strings.HasPrefix(lower, "sqlite://"):
+		return dsn[len("sqlite://"):]
+	default:
+		return dsn
+	}
+}
+
+// sanitizeDSN 对 DSN 中的密码进行脱敏，防止开发日志或错误信息泄露凭证。
+func sanitizeDSN(raw string) string {
+	if raw == "" {
+		return raw
+	}
+	switch detectDSNType(raw) {
+	case DSNTypeSQLite:
+		return raw
+	case DSNTypePostgres:
+		lower := strings.ToLower(raw)
+		if strings.HasPrefix(lower, "postgres://") || strings.HasPrefix(lower, "postgresql://") {
+			u, err := url.Parse(raw)
+			if err != nil {
+				return "<redacted>"
+			}
+			return u.Redacted()
+		}
+		fields := splitPostgresKeywordFields(raw)
+		for i, field := range fields {
+			key, _, ok := strings.Cut(field, "=")
+			if ok && strings.EqualFold(key, "password") {
+				fields[i] = key + "=***"
+			}
+		}
+		return strings.Join(fields, " ")
+	default:
+		slash := findMySQLDBSlash(raw)
+		if slash <= 0 {
+			return raw
+		}
+		atIdx := strings.LastIndexByte(raw[:slash], '@')
+		if atIdx <= 0 {
+			return raw
+		}
+		colonIdx := strings.IndexByte(raw[:atIdx], ':')
+		if colonIdx < 0 {
+			return raw
+		}
+		return raw[:colonIdx+1] + "***" + raw[atIdx:]
+	}
+}
+
 // parseSQLiteDSN parses the SQLite DSN string to a NodeConfig.
 // SQLite 没有网络连接的概念，这里只做信息提取（DBName/Addr/Params），
 // 返回的 DSN 结构仅用于指标与日志展示，原始 DSN 会原样交给驱动。
@@ -269,8 +418,7 @@ func parsePostgresDSN(dsn string) (cfg *DSN, err error) {
 //	sqlite://data.db?cache=shared（自定义前缀，驱动不认，open 时会去掉）
 func parseSQLiteDSN(dsn string) (cfg *DSN, err error) {
 	cfg = new(DSN)
-	dsn = strings.TrimPrefix(dsn, "sqlite3://")
-	dsn = strings.TrimPrefix(dsn, "sqlite://")
+	dsn = trimSQLitePrefix(dsn)
 	cfg.Net = "file"
 
 	pathParams := dsn
@@ -302,8 +450,7 @@ func parseSQLiteDSN(dsn string) (cfg *DSN, err error) {
 // SQLite 会去掉自定义的 sqlite:// / sqlite3:// 前缀。
 func driverDSN(dsn string) string {
 	if detectDSNType(dsn) == DSNTypeSQLite {
-		dsn = strings.TrimPrefix(dsn, "sqlite3://")
-		dsn = strings.TrimPrefix(dsn, "sqlite://")
+		dsn = trimSQLitePrefix(dsn)
 	}
 
 	return dsn

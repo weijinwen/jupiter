@@ -173,13 +173,11 @@ func RepairSQLMigration(ctx context.Context, name string, version int64, batch s
 	if err != nil {
 		return err
 	}
-	if dialect == goose.DialectMySQL && t.opts.lock && db.Stats().MaxOpenConnections == 1 {
-		db, err = openMySQLLockPool(dialector)
-		if err != nil {
-			return err
-		}
-		defer db.Close()
+	db, cleanup, err := t.lockPoolIfNeeded(db, dialector, dialect)
+	if err != nil {
+		return err
 	}
+	defer cleanup()
 	t.change = migrationChange{"repair", version}
 	t.batchID = batch
 	s, err := newChecksumStore(t, dialect)

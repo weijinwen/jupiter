@@ -28,7 +28,7 @@ type (
 	Interceptor func(dsn *DSN, op string, options *Config, next Handler) Handler
 )
 
-var errSlowCommand = errors.New("mysql slow command")
+var errSlowCommand = errors.New("db slow command")
 
 func metricInterceptor() Interceptor {
 	return func(dsn *DSN, op string, options *Config, next Handler) Handler {
@@ -40,7 +40,7 @@ func metricInterceptor() Interceptor {
 			// 错误日志：不受指标开关影响
 			if scope.Error != nil {
 				if !errors.Is(scope.Error, gorm.ErrRecordNotFound) {
-					xlog.Jupiter().Error("mysql err", xlog.FieldErr(scope.Error), xlog.FieldName(dsn.DBName+"."+scope.Name()), xlog.FieldMethod(op))
+					xlog.Jupiter().Error("db err", xlog.FieldErr(scope.Error), xlog.FieldName(dsn.DBName+"."+scope.Name()), xlog.FieldMethod(op))
 				} else {
 					xlog.Jupiter().Warn("record not found", xlog.FieldErr(scope.Error), xlog.FieldName(dsn.DBName+"."+scope.Name()), xlog.FieldMethod(op))
 				}
@@ -59,11 +59,15 @@ func metricInterceptor() Interceptor {
 
 			// 慢查询日志
 			if options.SlowThreshold > time.Duration(0) && options.SlowThreshold < cost {
+				var extMsg string
+				if scope.Statement != nil {
+					extMsg = logSQL(scope.Statement.SQL.String(), scope.Statement.Vars, options.DetailSQL)
+				}
 				xlog.Jupiter().Error(
 					"slow",
 					xlog.FieldErr(errSlowCommand),
 					xlog.FieldMethod(op),
-					xlog.FieldExtMessage(logSQL(scope.Statement.SQL.String(), scope.Statement.Vars, options.DetailSQL)),
+					xlog.FieldExtMessage(extMsg),
 					xlog.FieldAddr(dsn.Addr),
 					xlog.FieldName(dsn.DBName+"."+scope.Name()),
 					xlog.FieldCost(cost),

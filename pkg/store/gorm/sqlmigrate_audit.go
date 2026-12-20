@@ -11,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	mysqldriver "github.com/go-sql-driver/mysql"
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/database"
 	"github.com/weijinwen/jupiter/pkg"
@@ -42,7 +43,47 @@ func (s *checksumStore) ensureAudit(ctx context.Context, db database.DBTxConn) e
  checksum VARCHAR(64) NOT NULL, direction VARCHAR(16) NOT NULL, status VARCHAR(16) NOT NULL,
  duration_ms BIGINT NOT NULL, error_message TEXT NOT NULL, hostname TEXT NOT NULL,
  app_version TEXT NOT NULL, executed_at BIGINT NOT NULL)`)
-	return err
+	if err != nil {
+		return err
+	}
+	return s.ensureAuditIndexes(ctx, db)
+}
+
+func (s *checksumStore) ensureAuditIndexes(ctx context.Context, db database.DBTxConn) error {
+	baseName := s.Tablename()
+	if _, tbl, ok := strings.Cut(baseName, "."); ok {
+		baseName = tbl
+	}
+	indexes := []struct {
+		name string
+		cols string
+	}{
+		{baseName + "_ab_idx", "batch_id"},
+		{baseName + "_ads_idx", "direction, status"},
+	}
+	auditTable := s.auditTable()
+	for _, idx := range indexes {
+		var query string
+		switch s.dialect {
+		case goose.DialectMySQL:
+			query = "CREATE INDEX " + idx.name + " ON " + auditTable + " (" + idx.cols + ")"
+		case goose.DialectSQLite3:
+			if schema, tbl, ok := strings.Cut(auditTable, "."); ok {
+				query = "CREATE INDEX IF NOT EXISTS " + schema + "." + idx.name + " ON " + tbl + " (" + idx.cols + ")"
+			} else {
+				query = "CREATE INDEX IF NOT EXISTS " + idx.name + " ON " + auditTable + " (" + idx.cols + ")"
+			}
+		default:
+			query = "CREATE INDEX IF NOT EXISTS " + idx.name + " ON " + auditTable + " (" + idx.cols + ")"
+		}
+		if _, err := db.ExecContext(ctx, query); err != nil {
+			if s.dialect == goose.DialectMySQL && errors.Is(err, &mysqldriver.MySQLError{Number: 1061}) {
+				continue
+			}
+			return err
+		}
+	}
+	return nil
 }
 
 const auditColumns = "batch_id,version_id,filename,checksum,direction,status,duration_ms,error_message,hostname,app_version,executed_at"
@@ -74,25 +115,37 @@ func (s *checksumStore) audit(ctx context.Context, db database.DBTxConn, f migra
 // Goose 已回滚失败的事务并归还连接。使用独立的限时上下文保留取消、超时等失败信息。
 func (s *checksumStore) recordFailure(ctx context.Context, db *sql.DB, cause error) error {
 	var partial *goose.PartialError
-	if !errors.As(cause, &partial) {
+	if !errors.As(cause, &partial) || partial == nil || partial.Failed == nil || partial.Failed.Source == nil {
 		return cause
+	}
+	src := partial.Failed.Source
+	f, ok := s.files[src.Version]
+	if !ok {
+		f = migrationFile{version: src.Version, name: src.Path}
 	}
 	detached, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
-	if err := s.audit(detached, db, s.files[partial.Failed.Source.Version], partial.Failed.Duration, partial.Err); err != nil {
+	if err := s.audit(detached, db, f, partial.Failed.Duration, partial.Err); err != nil {
 		return errors.Join(cause, fmt.Errorf("write migration failure audit: %w", err))
 	}
 	return cause
 }
 
+const defaultMigrationHistoryLimit = 200
+
 // WriteSQLMigrationVersion 按库输出最高已应用版本。未初始化的数据库显示 0。
 func WriteSQLMigrationVersion(ctx context.Context, w io.Writer, names ...string) error {
-	return writeMigrationReport(ctx, w, false, "", names)
+	return writeMigrationReport(ctx, w, false, "", 0, names)
 }
 
-// WriteSQLMigrationHistory 按库输出完整的审计历史，最近执行的记录优先。
+// WriteSQLMigrationHistory 按库输出最近的审计历史（默认最多 200 条），最近执行的记录优先。
 func WriteSQLMigrationHistory(ctx context.Context, w io.Writer, names ...string) error {
-	return writeMigrationReport(ctx, w, true, "", names)
+	return WriteSQLMigrationHistoryLimit(ctx, w, defaultMigrationHistoryLimit, names...)
+}
+
+// WriteSQLMigrationHistoryLimit 按库输出最近的审计历史，limit <= 0 表示不限制条数。
+func WriteSQLMigrationHistoryLimit(ctx context.Context, w io.Writer, limit int, names ...string) error {
+	return writeMigrationReport(ctx, w, true, "", limit, names)
 }
 
 // WriteSQLMigrationBatch 输出同一批次在各数据源的审计记录。
@@ -100,10 +153,10 @@ func WriteSQLMigrationBatch(ctx context.Context, w io.Writer, batchID string, na
 	if strings.TrimSpace(batchID) == "" {
 		return errors.New("empty migration batch ID")
 	}
-	return writeMigrationReport(ctx, w, true, batchID, names)
+	return writeMigrationReport(ctx, w, true, batchID, 0, names)
 }
 
-func writeMigrationReport(ctx context.Context, w io.Writer, history bool, batchID string, names []string) error {
+func writeMigrationReport(ctx context.Context, w io.Writer, history bool, batchID string, limit int, names []string) error {
 	selected, err := selectSQLMigrationNames(names)
 	if err != nil {
 		return err
@@ -119,14 +172,14 @@ func writeMigrationReport(ctx context.Context, w io.Writer, history bool, batchI
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		if err := reportDatabase(ctx, w, history, batchID, name); err != nil {
+		if err := reportDatabase(ctx, w, history, batchID, limit, name); err != nil {
 			failures = append(failures, fmt.Errorf("database %s: %w", name, err))
 		}
 	}
 	return errors.Join(failures...)
 }
 
-func reportDatabase(ctx context.Context, w io.Writer, history bool, batchID, name string) error {
+func reportDatabase(ctx context.Context, w io.Writer, history bool, batchID string, limit int, name string) error {
 	target, err := resolveSQLMigration(name)
 	if err != nil {
 		return err
@@ -161,7 +214,11 @@ func reportDatabase(ctx context.Context, w io.Writer, history bool, batchID, nam
 		query += " WHERE batch_id=" + s.bind(1)
 		args = append(args, batchID)
 	}
-	rows, err := db.QueryContext(ctx, query+" ORDER BY id DESC", args...)
+	query += " ORDER BY id DESC"
+	if limit > 0 {
+		query += " LIMIT " + strconv.Itoa(limit+1)
+	}
+	rows, err := db.QueryContext(ctx, query, args...)
 	if err != nil {
 		if isMissingMigrationTable(dialect, err) {
 			_, err = fmt.Fprintln(w, "  no migration audit records")
@@ -169,9 +226,14 @@ func reportDatabase(ctx context.Context, w io.Writer, history bool, batchID, nam
 		return err
 	}
 	defer rows.Close()
-	found := false
+	count := 0
+	truncated := false
 	for rows.Next() {
-		found = true
+		if limit > 0 && count >= limit {
+			truncated = true
+			break
+		}
+		count++
 		var batch, file, hash, direction, status, msg, host, app string
 		var version, duration, at int64
 		if err := rows.Scan(&batch, &version, &file, &hash, &direction, &status, &duration, &msg, &host, &app, &at); err != nil {
@@ -184,8 +246,13 @@ func reportDatabase(ctx context.Context, w io.Writer, history bool, batchID, nam
 	if err := rows.Err(); err != nil {
 		return err
 	}
-	if !found {
+	if count == 0 {
 		_, err = fmt.Fprintln(w, "  no migration audit records")
+		return err
 	}
-	return err
+	if truncated {
+		_, err = fmt.Fprintf(w, "  ... (showing latest %d records)\n", limit)
+		return err
+	}
+	return nil
 }
