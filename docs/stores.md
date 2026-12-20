@@ -1,6 +1,6 @@
 # Jupiter 存储组件
 
-本文档介绍 Jupiter 框架中的各种存储组件，包括 GORM、MongoDB、MeiliSearch、Elasticsearch 等，以及它们的使用方法和配置选项。
+本文档介绍 Jupiter 框架中的各种存储组件，包括 GORM、MeiliSearch、Elasticsearch 等，以及它们的使用方法和配置选项。
 
 ## 概述
 
@@ -600,239 +600,6 @@ func (u *User) AfterUpdate(tx *gorm.DB) error {
 }
 ```
 
-## MongoDB 存储
-
-### 基本使用
-
-```go
-// 创建 MongoDB 连接
-client := mongox.StdConfig("default").Build()
-
-// 获取集合
-collection := client.Database("testdb").Collection("users")
-
-// 定义文档结构
-type User struct {
-    ID   primitive.ObjectID `bson:"_id,omitempty"`
-    Name string             `bson:"name"`
-    Age  int                `bson:"age"`
-    CreatedAt time.Time      `bson:"created_at"`
-    UpdatedAt time.Time      `bson:"updated_at"`
-}
-
-// 插入文档
-user := User{
-    Name: "John",
-    Age:  30,
-    CreatedAt: time.Now(),
-    UpdatedAt: time.Now(),
-}
-result, err := collection.InsertOne(context.Background(), user)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("插入ID: %v\n", result.InsertedID)
-
-// 查询文档
-var resultUser User
-err = collection.FindOne(context.Background(), bson.M{"name": "John"}).Decode(&resultUser)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("用户: %s, 年龄: %d\n", resultUser.Name, resultUser.Age)
-```
-
-### 配置选项
-
-```toml
-# MongoDB 配置
-[jupiter.mongo.default]
-# DSN 地址（必填）
-dsn = "mongodb://localhost:27017"
-# Socket 超时时间，默认 5s
-socketTimeout = "5s"
-# 连接池大小（最大连接数），默认 100
-poolLimit = 100
-
-# 副本集配置
-[jupiter.mongo.replica_set]
-dsn = "mongodb://localhost:27017,localhost:27018,localhost:27019/?replicaSet=rs0"
-socketTimeout = "5s"
-poolLimit = 100
-
-# 分片集群配置
-[jupiter.mongo.sharded_cluster]
-dsn = "mongodb://mongos1:27017,mongos2:27017,mongos3:27017"
-socketTimeout = "5s"
-poolLimit = 100
-```
-
-> **配置键与构建行为**：`mongox.StdConfig("default")` 实际查找 `jupiter.mongo.default`，缺少 `jupiter.` 前缀会直接 panic。`socketTimeout` 或 `poolLimit` 为 0 时 `Build()` 也会 panic。`Build()` 仅调用 `mongo.Connect`，不会 ping 或校验连通性；包内未封装 `Close`/`Disconnect`，需要自行持有 `*mongo.Client` 并调用 `Disconnect`。`/debug/mongo/stats` 路由注册在 `net/http` 的 `DefaultServeMux`，不在 governor 的 mux 上。
-
-### 查询操作
-
-```go
-// 基本查询
-var user User
-err := collection.FindOne(context.Background(), bson.M{"name": "John"}).Decode(&user)
-if err != nil {
-    panic(err)
-}
-
-// 条件查询
-cursor, err := collection.Find(context.Background(), bson.M{"age": bson.M{"$gt": 18}})
-if err != nil {
-    panic(err)
-}
-defer cursor.Close(context.Background())
-
-var users []User
-for cursor.Next(context.Background()) {
-    var user User
-    if err := cursor.Decode(&user); err != nil {
-        panic(err)
-    }
-    users = append(users, user)
-}
-
-// 复杂查询
-filter := bson.M{
-    "age": bson.M{"$gte": 18, "$lte": 30},
-    "name": bson.M{"$regex": primitive.Regex{Pattern: "^J", Options: "i"}},
-}
-cursor, err = collection.Find(context.Background(), filter)
-if err != nil {
-    panic(err)
-}
-defer cursor.Close(context.Background())
-
-// 排序
-opts := options.Find().SetSort(bson.M{"age": 1, "name": 1})
-cursor, err = collection.Find(context.Background(), bson.M{}, opts)
-if err != nil {
-    panic(err)
-}
-defer cursor.Close(context.Background())
-
-// 分页
-skip := (page - 1) * size
-opts = options.Find().SetSort(bson.M{"_id": -1}).SetSkip(int64(skip)).SetLimit(int64(size))
-cursor, err = collection.Find(context.Background(), bson.M{}, opts)
-if err != nil {
-    panic(err)
-}
-defer cursor.Close(context.Background())
-```
-
-### 更新操作
-
-```go
-// 更新单个文档
-filter := bson.M{"name": "John"}
-update := bson.M{"$set": bson.M{"age": 35}}
-result, err := collection.UpdateOne(context.Background(), filter, update)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("匹配文档数: %d, 更新文档数: %d\n", result.MatchedCount, result.ModifiedCount)
-
-// 更新多个文档
-filter = bson.M{"age": bson.M{"$lt": 18}}
-update = bson.M{"$set": bson.M{"status": "minor"}}
-result, err = collection.UpdateMany(context.Background(), filter, update)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("匹配文档数: %d, 更新文档数: %d\n", result.MatchedCount, result.ModifiedCount)
-
-// 替换文档
-filter = bson.M{"name": "John"}
-replacement := User{
-    Name: "John Doe",
-    Age:  35,
-    CreatedAt: time.Now(),
-    UpdatedAt: time.Now(),
-}
-result, err = collection.ReplaceOne(context.Background(), filter, replacement)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("匹配文档数: %d, 更新文档数: %d\n", result.MatchedCount, result.ModifiedCount)
-
-// 更新或插入
-filter = bson.M{"name": "Alice"}
-update = bson.M{"$set": bson.M{"age": 25}}
-opts := options.Update().SetUpsert(true)
-result, err = collection.UpdateOne(context.Background(), filter, update, opts)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("匹配文档数: %d, 更新文档数: %d, 插入ID: %v\n", 
-    result.MatchedCount, result.ModifiedCount, result.UpsertedID)
-```
-
-### 删除操作
-
-```go
-// 删除单个文档
-filter := bson.M{"name": "John"}
-result, err := collection.DeleteOne(context.Background(), filter)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("删除文档数: %d\n", result.DeletedCount)
-
-// 删除多个文档
-filter = bson.M{"age": bson.M{"$lt": 18}}
-result, err = collection.DeleteMany(context.Background(), filter)
-if err != nil {
-    panic(err)
-}
-fmt.Printf("删除文档数: %d\n", result.DeletedCount)
-```
-
-### 事务处理
-
-```go
-// 开始会话
-session, err := client.StartSession()
-if err != nil {
-    panic(err)
-}
-defer session.EndSession(context.Background())
-
-// 在事务中执行操作
-err = mongo.WithSession(context.Background(), session, func(sc mongo.SessionContext) error {
-    // 开始事务
-    if err := sc.StartTransaction(); err != nil {
-        return err
-    }
-    
-    // 在事务中执行操作
-    if _, err := collection.InsertOne(sc, User{Name: "John", Age: 30}); err != nil {
-        // 中止事务
-        _ = sc.AbortTransaction(sc)
-        return err
-    }
-    
-    if _, err := collection.InsertOne(sc, User{Name: "Jane", Age: 25}); err != nil {
-        // 中止事务
-        _ = sc.AbortTransaction(sc)
-        return err
-    }
-    
-    // 提交事务
-    if err := sc.CommitTransaction(sc); err != nil {
-        return err
-    }
-    
-    return nil
-})
-if err != nil {
-    panic(err)
-}
-```
-
 ## 存储最佳实践
 
 ### 1. 连接池配置
@@ -846,12 +613,6 @@ cfg.MaxOpenConns = 100        // 最大打开连接数
 cfg.MaxIdleConns = 10         // 最大空闲连接数
 cfg.ConnMaxLifetime = time.Hour // 连接最大生存时间
 db := cfg.MustBuild()         // 或 cfg.MustSingleton()
-
-// MongoDB 连接池配置（仅支持最大连接池大小与 socket 超时）
-mcfg := mongox.StdConfig("default")
-mcfg.PoolLimit = 100
-mcfg.SocketTimeout = 5 * time.Second
-client := mcfg.Build()
 ```
 
 ### 2. 事务处理
@@ -875,34 +636,6 @@ err := db.Transaction(func(tx *gorm.DB) error {
 if err != nil {
     panic(err)
 }
-
-// MongoDB 事务
-session, err := client.StartSession()
-if err != nil {
-    panic(err)
-}
-defer session.EndSession(context.Background())
-
-err = mongo.WithSession(context.Background(), session, func(sc mongo.SessionContext) error {
-    if err := sc.StartTransaction(); err != nil {
-        return err
-    }
-    
-    if _, err := collection.InsertOne(sc, User{Name: "John", Age: 30}); err != nil {
-        _ = sc.AbortTransaction(sc)
-        return err
-    }
-    
-    if _, err := collection.InsertOne(sc, User{Name: "Jane", Age: 25}); err != nil {
-        _ = sc.AbortTransaction(sc)
-        return err
-    }
-    
-    return sc.CommitTransaction(sc)
-})
-if err != nil {
-    panic(err)
-}
 ```
 
 ### 3. 索引优化
@@ -918,16 +651,6 @@ type User struct {
     Email string `gorm:"size:100;not null;uniqueIndex"`
     CreatedAt time.Time
     UpdatedAt time.Time
-}
-
-// MongoDB 索引
-indexModel := mongo.IndexModel{
-    Keys: bson.M{"name": 1, "age": 1},
-    Options: options.Index().SetName("name_age_index"),
-}
-_, err := collection.Indexes().CreateOne(context.Background(), indexModel)
-if err != nil {
-    panic(err)
 }
 ```
 
@@ -949,14 +672,6 @@ result = db.Preload("Company").Preload("Roles").Find(&users)
 if result.Error != nil {
     panic(result.Error)
 }
-
-// MongoDB 查询优化
-projection := bson.M{"name": 1, "age": 1}
-cursor, err := collection.Find(context.Background(), bson.M{"age": bson.M{"$gt": 18}}, options.Find().SetProjection(projection))
-if err != nil {
-    panic(err)
-}
-defer cursor.Close(context.Background())
 ```
 
 ## 总结

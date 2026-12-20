@@ -16,7 +16,7 @@ const (
 	ModuleRegistryEtcd
 	ModuleRegistryConsul
 
-	ModuleStoreMongoDB
+	_ // 原 ModuleStoreMongoDB，占位保持后续枚举值兼容
 	ModuleStoreGorm
 	ModuleStoreTableStore
 	ModuleClusterRedis

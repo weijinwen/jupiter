@@ -46,7 +46,7 @@ func TestModuleValues(t *testing.T) {
 		ModuleClientGrpc, ModuleClientResty, ModuleClientRedis, ModuleClientRocketMQ,
 		ModuleClientEtcd, ModuleClientConsul, ModuleClientKafka,
 		ModuleRegistryEtcd, ModuleRegistryConsul,
-		ModuleStoreMongoDB, ModuleStoreGorm, ModuleStoreTableStore,
+		ModuleStoreGorm, ModuleStoreTableStore,
 		ModuleClusterRedis, ModuleClientSearch, ModuleStoreElasticsearch,
 	}
 	seen := make(map[Module]bool, len(modules))

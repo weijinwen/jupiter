@@ -16,7 +16,7 @@
 - **监控指标**：集成 Prometheus 指标收集，governor 内置 `/metrics` 端点
 - **日志管理**：基于 zap 的结构化日志系统
 - **缓存支持**：内置 FreeCache、Golang LRU 多种缓存实现
-- **数据库支持**：支持 MySQL、PostgreSQL、SQLite（GORM）、MongoDB（`mongox`）、MeiliSearch、Elasticsearch 等多种数据存储
+- **数据库支持**：支持 MySQL、PostgreSQL、SQLite（GORM）、MeiliSearch、Elasticsearch 等多种数据存储
 - [定时任务](docs/worker.md)支持跨实例管理及配置变更审计。
 - [SQL 迁移](docs/stores.md#迁移命令)支持风险检查、回滚预览、脏状态与基线保护。
 - **客户端支持**：内置 Redis 客户端与基于 Resty 的 HTTP 客户端
@@ -151,8 +151,7 @@ jupiter/
 │   ├── store/             # 存储实现
 │   │   ├── elasticsearch/ # Elasticsearch 存储
 │   │   ├── gorm/          # GORM 数据库 ORM
-│   │   ├── meilisearch/   # MeiliSearch 搜索引擎
-│   │   └── mongox/        # MongoDB 扩展
+│   │   └── meilisearch/   # MeiliSearch 搜索引擎
 │   ├── util/              # 通用工具
 │   ├── worker/            # Worker 命令注册
 │   └── xlog/              # 日志组件

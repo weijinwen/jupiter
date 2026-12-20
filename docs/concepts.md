@@ -43,7 +43,7 @@ graph TB
     
     B --> G[xgin/xhertz/governor]
     C --> H[redis/resty]
-    D --> I[gorm/mongox/meilisearch/elasticsearch]
+    D --> I[gorm/meilisearch/elasticsearch]
     E --> J[xfreecache/xgolanglru]
     
     L[Core] --> M[Config]
@@ -194,9 +194,6 @@ restyClient := resty.StdConfig("default").MustSingleton()
 ```go
 // 使用 GORM 连接 MySQL（配置键 jupiter.database.mysql）
 db := gorm.StdConfig("mysql").MustBuild()
-
-// 使用 MongoDB（配置键 jupiter.mongo.mongo）
-mongoClient := mongox.StdConfig("mongo").Build()
 
 // 使用 MeiliSearch（配置键 jupiter.search.default）
 searchClient := meilisearch.StdConfig("default").MustSingleton()

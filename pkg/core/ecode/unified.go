@@ -35,7 +35,4 @@ const (
 	ModClientRedis = "client.redis"
 	// ModeClientResty ...
 	ModeClientResty = "client.resty"
-
-	// ModStoreMongo ...
-	ModStoreMongo = "store.mongo"
 )

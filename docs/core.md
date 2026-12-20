@@ -214,7 +214,6 @@ const (
     ModProc          = "proc"          // 进程/自动 GOMAXPROCS 等
     ModClientRedis   = "client.redis"  // Redis 客户端
     ModeClientResty  = "client.resty"  // HTTP 客户端（注意源码拼写为 ModeClientResty）
-    ModStoreMongo    = "store.mongo"   // MongoDB 存储
 )
 ```
 
@@ -367,7 +366,7 @@ const (
     ModuleRegistryEtcd
     ModuleRegistryConsul
 
-    ModuleStoreMongoDB
+    _ // 原 ModuleStoreMongoDB，占位保持后续枚举值兼容
     ModuleStoreGorm
     ModuleStoreTableStore
     ModuleClusterRedis
