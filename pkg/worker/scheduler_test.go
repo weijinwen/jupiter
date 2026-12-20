@@ -134,7 +134,7 @@ func TestSchedulerSpecEveryRegistered(t *testing.T) {
 		Enable: true,
 		Tasks:  map[string]TaskConfig{"every": {Spec: "@every 10s"}},
 	})
-	assert.Contains(t, s.locks, "every")
+	assert.Contains(t, s.entries, "every")
 	assert.Len(t, s.cron.Entries(), 1)
 }
 
@@ -154,7 +154,7 @@ func TestSchedulerWithSeconds(t *testing.T) {
 		WithSeconds: false,
 		Tasks:       map[string]TaskConfig{"sec": {Spec: "* * * * * *"}},
 	})
-	assert.Empty(t, s.locks, "6-field spec should be rejected without withSeconds")
+	assert.Empty(t, s.entries, "6-field spec should be rejected without withSeconds")
 	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
 
 	// withSeconds=true 时合法，且每秒触发
@@ -185,12 +185,12 @@ func TestSchedulerSkipOverlapAndConcurrent(t *testing.T) {
 	})
 	done := make(chan struct{})
 	go func() {
-		s.runTask("skip", TaskConfig{Spec: farSpec}, TaskTriggerManual)
+		s.runTask("skip", TaskTriggerManual, nil)
 		close(done)
 	}()
 	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&calls) == 1 }, "first run")
 	// 第二次触发（模拟 cron 到点）应被跳过
-	s.runTask("skip", TaskConfig{Spec: farSpec}, TaskTriggerManual)
+	s.runTask("skip", TaskTriggerManual, nil)
 	assert.Equal(t, int32(1), atomic.LoadInt32(&calls), "overlapping trigger should be skipped")
 	close(release)
 	<-done
@@ -214,19 +214,35 @@ func TestSchedulerSkipOverlapAndConcurrent(t *testing.T) {
 
 	s2 := startScheduler(t, &SchedulerConfig{
 		Enable: true,
-		Tasks:  map[string]TaskConfig{"concurrent": {Spec: farSpec, Concurrent: true}},
+		Tasks:  map[string]TaskConfig{"concurrent": {Spec: farSpec}},
 	})
+	require.NoError(t, s2.UpdateTask(context.Background(), "concurrent", TaskUpdate{Concurrent: boolPtr(true)}))
 	var wg sync.WaitGroup
+	defer func() {
+		close(release2)
+		wg.Wait()
+	}()
 	for i := 0; i < 3; i++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			s2.runTask("concurrent", TaskConfig{Spec: farSpec, Concurrent: true}, TaskTriggerManual)
+			s2.runTask("concurrent", TaskTriggerManual, nil)
 		}()
 	}
-	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&maxRunning) >= 2 }, "concurrent runs")
-	close(release2)
-	wg.Wait()
+	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&maxRunning) == 3 }, "concurrent runs")
+
+	require.NoError(t, s2.UpdateTask(context.Background(), "concurrent", TaskUpdate{Concurrent: boolPtr(false)}))
+	skipped := make(chan struct{})
+	go func() {
+		s2.runTask("concurrent", TaskTriggerManual, nil)
+		close(skipped)
+	}()
+	select {
+	case <-skipped:
+		assert.Equal(t, TaskStatusSkipped, s2.Tasks()[0].LastRun.Status)
+	case <-time.After(time.Second):
+		t.Fatal("serial mode should skip while previous parallel runs are still active")
+	}
 }
 
 func TestSchedulerPanicRecover(t *testing.T) {
@@ -246,8 +262,8 @@ func TestSchedulerPanicRecover(t *testing.T) {
 
 	// panic 被 recover，调用不崩溃，后续仍能继续执行
 	assert.NotPanics(t, func() {
-		s.runTask("panic", TaskConfig{Spec: farSpec}, TaskTriggerManual)
-		s.runTask("panic", TaskConfig{Spec: farSpec}, TaskTriggerManual)
+		s.runTask("panic", TaskTriggerManual, nil)
+		s.runTask("panic", TaskTriggerManual, nil)
 	})
 	assert.Equal(t, int32(2), atomic.LoadInt32(&calls))
 }
@@ -270,7 +286,7 @@ func TestSchedulerTimeout(t *testing.T) {
 		Enable: true,
 		Tasks:  map[string]TaskConfig{"slow": {Spec: farSpec, Timeout: 30 * time.Millisecond}},
 	})
-	s.runTask("slow", TaskConfig{Spec: farSpec, Timeout: 30 * time.Millisecond}, TaskTriggerManual)
+	s.runTask("slow", TaskTriggerManual, nil)
 
 	select {
 	case <-canceled:
@@ -301,10 +317,10 @@ func TestSchedulerInvalidConfigSkipped(t *testing.T) {
 	})
 
 	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&calls) >= 1 }, "valid task should run")
-	assert.Contains(t, s.locks, "good")
-	assert.NotContains(t, s.locks, "missing")
-	assert.NotContains(t, s.locks, "emptyname")
-	assert.NotContains(t, s.locks, "bad")
+	assert.Contains(t, s.entries, "good")
+	assert.NotContains(t, s.entries, "missing")
+	assert.NotContains(t, s.entries, "emptyname")
+	assert.NotContains(t, s.entries, "bad")
 }
 
 func TestSchedulerTaskDisabled(t *testing.T) {
@@ -327,7 +343,7 @@ func TestSchedulerTaskDisabled(t *testing.T) {
 
 	time.Sleep(50 * time.Millisecond)
 	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
-	assert.NotContains(t, s.locks, "off")
+	assert.NotContains(t, s.entries, "off")
 }
 
 func TestSchedulerStopCancelsAndWaits(t *testing.T) {
@@ -485,9 +501,9 @@ func TestSchedulerConfigFromConfInvalidSpecSkipped(t *testing.T) {
 	s := startScheduler(t, SchedulerConfigFromConf())
 
 	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&calls) >= 1 }, "valid task should run")
-	assert.Contains(t, s.locks, "valid")
-	assert.NotContains(t, s.locks, "invalid")
-	assert.NotContains(t, s.locks, "unregistered")
+	assert.Contains(t, s.entries, "valid")
+	assert.NotContains(t, s.entries, "invalid")
+	assert.NotContains(t, s.entries, "unregistered")
 }
 
 func TestSchedulerStartTwiceAndAfterStop(t *testing.T) {
@@ -644,8 +660,8 @@ func TestSchedulerErrorReturnStillContinues(t *testing.T) {
 		Enable: true,
 		Tasks:  map[string]TaskConfig{"failing": {Spec: farSpec}},
 	})
-	s.runTask("failing", TaskConfig{Spec: farSpec}, TaskTriggerManual)
-	s.runTask("failing", TaskConfig{Spec: farSpec}, TaskTriggerManual)
+	s.runTask("failing", TaskTriggerManual, nil)
+	s.runTask("failing", TaskTriggerManual, nil)
 	assert.Equal(t, int32(2), atomic.LoadInt32(&calls), "task should continue after returning error")
 }
 
@@ -700,7 +716,7 @@ func TestSchedulerResidentRegisteredAutoRuns(t *testing.T) {
 	s := startScheduler(t, &SchedulerConfig{Enable: true, ImmediatelyRun: true})
 
 	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&calls) >= 1 }, "resident task should run via immediatelyRun")
-	assert.Contains(t, s.locks, "res")
+	assert.Contains(t, s.entries, "res")
 	assert.Len(t, s.cron.Entries(), 1)
 }
 
@@ -753,25 +769,25 @@ func TestSchedulerResidentTOMLOverride(t *testing.T) {
 	s := startScheduler(t, SchedulerConfigFromConf())
 
 	// 字段级覆盖：spec/timeout/concurrent 取 TOML
-	res := s.tasks["res"]
+	res := s.settings["res"]
 	assert.Equal(t, "*/5 * * * *", res.Spec)
 	assert.Equal(t, 2*time.Minute, res.Timeout)
 	assert.True(t, res.Concurrent)
 
 	// 未写 spec 回退代码默认
-	keep := s.tasks["keepDefault"]
+	keep := s.settings["keepDefault"]
 	assert.Equal(t, "@every 10s", keep.Spec)
 	assert.Equal(t, time.Minute, keep.Timeout)
 	assert.False(t, keep.Concurrent)
 
 	// enable=false 单独关闭该任务
-	assert.NotContains(t, s.tasks, "off")
-	assert.NotContains(t, s.locks, "off")
+	assert.False(t, s.settings["off"].enabled())
+	assert.NotContains(t, s.entries, "off")
 
 	// TOML spec 为空时回退代码默认 spec
-	empty := s.tasks["emptySpec"]
+	empty := s.settings["emptySpec"]
 	assert.Equal(t, "@every 10s", empty.Spec)
-	assert.Contains(t, s.locks, "emptySpec")
+	assert.Contains(t, s.entries, "emptySpec")
 }
 
 func TestSchedulerResidentEmptySpecSkipped(t *testing.T) {
@@ -787,7 +803,7 @@ func TestSchedulerResidentEmptySpecSkipped(t *testing.T) {
 	s := startScheduler(t, &SchedulerConfig{Enable: true, ImmediatelyRun: true})
 	time.Sleep(30 * time.Millisecond)
 	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
-	assert.NotContains(t, s.locks, "nospec")
+	assert.NotContains(t, s.entries, "nospec")
 	// 命令本身仍可用
 	_, ok := registry.Get("nospec")
 	assert.True(t, ok)
@@ -816,7 +832,7 @@ func TestSchedulerOneTimeCommandStillSchedulableByTOML(t *testing.T) {
 
 	s := startScheduler(t, SchedulerConfigFromConf())
 	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&calls) >= 1 }, "one-time command can be scheduled via TOML")
-	assert.Contains(t, s.locks, "oneTime")
+	assert.Contains(t, s.entries, "oneTime")
 }
 
 func TestSchedulerResidentDisabledByTOMLButOneTimeFallback(t *testing.T) {
@@ -839,7 +855,7 @@ func TestSchedulerResidentDisabledByTOMLButOneTimeFallback(t *testing.T) {
 	})
 	time.Sleep(30 * time.Millisecond)
 	assert.Equal(t, int32(0), atomic.LoadInt32(&calls))
-	assert.NotContains(t, s.locks, "res")
+	assert.NotContains(t, s.entries, "res")
 }
 
 func TestSchedulerResidentImmediatelyRunUsesMergedSpec(t *testing.T) {
@@ -861,8 +877,8 @@ func TestSchedulerResidentImmediatelyRunUsesMergedSpec(t *testing.T) {
 		},
 	})
 	waitFor(t, time.Second, func() bool { return atomic.LoadInt32(&calls) >= 1 }, "resident task should run")
-	assert.Equal(t, "*/5 * * * *", s.tasks["res"].Spec)
-	assert.Equal(t, time.Minute, s.tasks["res"].Timeout)
+	assert.Equal(t, "*/5 * * * *", s.settings["res"].Spec)
+	assert.Equal(t, time.Minute, s.settings["res"].Timeout)
 }
 
 // ---------- 任务日志存储与管理能力 ----------
@@ -894,7 +910,7 @@ func TestSchedulerLogsAndLastResult(t *testing.T) {
 	}))
 	done := make(chan struct{})
 	go func() {
-		s.runTask("logtask", TaskConfig{Spec: farSpec}, TaskTriggerCron)
+		s.runTask("logtask", TaskTriggerCron, s.entries["logtask"])
 		close(done)
 	}()
 	<-inserting
@@ -952,20 +968,21 @@ func TestSchedulerLogsFailureAndTimeoutAndSkip(t *testing.T) {
 		"block": {Spec: "@every 10s"},
 	}})
 
-	s.runTask("fail", TaskConfig{Spec: "@every 10s"}, TaskTriggerCron)
-	s.runTask("slow", TaskConfig{Spec: "@every 10s", Timeout: 20 * time.Millisecond}, TaskTriggerCron)
+	s.runTask("fail", TaskTriggerCron, s.entries["fail"])
+	s.runTask("slow", TaskTriggerCron, s.entries["slow"])
 
 	// 模拟并发跳过
 	done := make(chan struct{})
 	go func() {
-		s.runTask("block", TaskConfig{Spec: "@every 10s"}, TaskTriggerCron)
+		s.runTask("block", TaskTriggerCron, s.entries["block"])
 		close(done)
 	}()
 	waitFor(t, time.Second, func() bool {
-		logs, _, _ := s.Logs(context.Background(), LogQuery{Task: "block"})
-		return len(logs) == 0 && s.locks["block"].TryLock() == false
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		return s.running["block"] == 1
 	}, "block task should be running")
-	s.runTask("block", TaskConfig{Spec: "@every 10s"}, TaskTriggerCron)
+	s.runTask("block", TaskTriggerCron, s.entries["block"])
 	close(release)
 	<-done
 
@@ -1007,16 +1024,16 @@ func TestSchedulerSetEnabledPersistsAndApplies(t *testing.T) {
 	require.NoError(t, s.SetEnabled("toggle", false))
 	assert.NotContains(t, s.entries, "toggle")
 
-	states, err := s.getStore().LoadStates(context.Background())
+	state, err := s.getStore().loadTask(context.Background(), "toggle")
 	require.NoError(t, err)
-	assert.Equal(t, false, states["toggle"])
+	assert.Zero(t, state.Enabled)
 
 	// 重新开启：立即挂回
 	require.NoError(t, s.SetEnabled("toggle", true))
 	assert.Contains(t, s.entries, "toggle")
-	states, err = s.getStore().LoadStates(context.Background())
+	state, err = s.getStore().loadTask(context.Background(), "toggle")
 	require.NoError(t, err)
-	assert.Equal(t, true, states["toggle"])
+	assert.Equal(t, int8(1), state.Enabled)
 
 	// 一次性命令不可切换
 	Register(&testCommand{name: "oneshot", fn: func(ctx context.Context) error { return nil }})
@@ -1067,10 +1084,9 @@ func TestSchedulerConcurrentSetEnabledKeepsStoreAndCronInSync(t *testing.T) {
 	require.NoError(t, <-enabled)
 	require.NoError(t, <-disabled)
 
-	states, err := store.LoadStates(context.Background())
+	state, err := store.loadTask(context.Background(), "toggle")
 	require.NoError(t, err)
-	require.Contains(t, states, "toggle")
-	assert.False(t, states["toggle"])
+	assert.Zero(t, state.Enabled)
 	assert.False(t, s.Tasks()[0].Enabled)
 	assert.Empty(t, s.cron.Entries())
 }
@@ -1088,7 +1104,7 @@ func TestSchedulerTasksList(t *testing.T) {
 		"codeAndToml":  {Spec: "*/5 * * * *", Timeout: time.Minute, Concurrent: true},
 		"tomlResident": {Spec: "@every 30s"},
 	}})
-	s.runTask("codeOnly", TaskConfig{Spec: "@every 10s"}, TaskTriggerManual)
+	s.runTask("codeOnly", TaskTriggerManual, nil)
 
 	infos := s.Tasks()
 	byName := make(map[string]TaskInfo, len(infos))
@@ -1181,9 +1197,9 @@ func TestSchedulerMemoryModeWithoutStore(t *testing.T) {
 	assert.Empty(t, logs)
 
 	// 执行仍可用，只记内存最近结果
-	s.runTask("mem", TaskConfig{Spec: "@every 10s"}, TaskTriggerCron)
+	s.runTask("mem", TaskTriggerCron, s.entries["mem"])
 	assert.Nil(t, s.Tasks()[0].LastRun)
-	s.runTask("mem", TaskConfig{Spec: "@every 10s"}, TaskTriggerManual)
+	s.runTask("mem", TaskTriggerManual, nil)
 	s.mu.Lock()
 	lr := s.lastResults["mem"]
 	s.mu.Unlock()
@@ -1264,7 +1280,7 @@ func TestSchedulerOutputCapturedInLog(t *testing.T) {
 		TablePrefix: "m_",
 		Tasks:       map[string]TaskConfig{"outtask": {Spec: farSpec}},
 	})
-	s.runTask("outtask", TaskConfig{Spec: farSpec}, TaskTriggerCron)
+	s.runTask("outtask", TaskTriggerCron, s.entries["outtask"])
 
 	logs, total, err := s.Logs(context.Background(), LogQuery{Task: "outtask"})
 	require.NoError(t, err)

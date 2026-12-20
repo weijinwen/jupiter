@@ -17,6 +17,8 @@ package worker
 import (
 	"context"
 	"fmt"
+	"slices"
+	"sort"
 	"strings"
 	"time"
 
@@ -64,12 +66,34 @@ type TaskLog struct {
 	CreateAt   int64  `json:"create_at" gorm:"column:create_at"`
 }
 
-// TaskState 任务启停状态的持久化记录
+// TaskState 常驻任务的持久化调度设置。
 type TaskState struct {
-	ID       uint64 `gorm:"column:id;primaryKey;autoIncrement"`
-	Task     string `gorm:"column:task"`
-	Enabled  int8   `gorm:"column:enabled"`
-	UpdateAt int64  `gorm:"column:update_at"`
+	ID         uint64  `gorm:"column:id;primaryKey;autoIncrement"`
+	Task       string  `gorm:"column:task"`
+	Enabled    int8    `gorm:"column:enabled"`
+	Spec       *string `gorm:"column:spec"`
+	Concurrent *bool   `gorm:"column:concurrent"`
+	UpdateAt   int64   `gorm:"column:update_at"`
+}
+
+func newTaskState(name string, config TaskConfig) TaskState {
+	state := TaskState{Task: name, Spec: &config.Spec, Concurrent: &config.Concurrent, UpdateAt: time.Now().Unix()}
+	if config.enabled() {
+		state.Enabled = 1
+	}
+	return state
+}
+
+func (state TaskState) apply(config TaskConfig) TaskConfig {
+	enabled := state.Enabled == 1
+	config.Enable = &enabled
+	if state.Spec != nil {
+		config.Spec = *state.Spec
+	}
+	if state.Concurrent != nil {
+		config.Concurrent = *state.Concurrent
+	}
+	return config
 }
 
 // LogQuery 任务执行日志查询条件
@@ -101,7 +125,7 @@ func (q LogQuery) normalize() LogQuery {
 	return q
 }
 
-// taskStore 任务日志与启停状态的 gorm 存储。
+// taskStore 任务日志与调度设置的 gorm 存储。
 // 通过 singleton 复用已初始化的数据源，避免 worker 反向依赖 pkg/store/gorm。
 type taskStore struct {
 	db         *gorm.DB
@@ -186,10 +210,12 @@ func (t *taskStore) migrate() error {
   `+"`id`"+` bigint unsigned NOT NULL AUTO_INCREMENT COMMENT '主键ID',
   `+"`task`"+` varchar(128) NOT NULL DEFAULT '' COMMENT '任务名',
   `+"`enabled`"+` tinyint NOT NULL DEFAULT 0 COMMENT '是否启用: 0=关闭,1=开启',
+  `+"`spec`"+` text COMMENT 'Cron 表达式或 @every 间隔',
+  `+"`concurrent`"+` boolean COMMENT '是否允许同一任务并行执行',
   `+"`update_at`"+` bigint NOT NULL DEFAULT 0 COMMENT '更新时间',
   PRIMARY KEY (`+"`id`"+`),
   UNIQUE KEY `+"`uk_task`"+` (`+"`task`"+`)
-) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='定时任务启停状态'`, stateTable),
+) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COMMENT='定时任务调度设置'`, stateTable),
 		}
 	case "postgres":
 		stmts = []string{
@@ -213,6 +239,8 @@ func (t *taskStore) migrate() error {
   "id" BIGSERIAL PRIMARY KEY,
   "task" VARCHAR(128) NOT NULL DEFAULT '',
   "enabled" SMALLINT NOT NULL DEFAULT 0,
+  "spec" TEXT,
+  "concurrent" BOOLEAN,
   "update_at" BIGINT NOT NULL DEFAULT 0,
   UNIQUE ("task")
 )`, stateTable),
@@ -239,6 +267,8 @@ func (t *taskStore) migrate() error {
   "id" INTEGER PRIMARY KEY AUTOINCREMENT,
   "task" VARCHAR(128) NOT NULL DEFAULT '',
   "enabled" INTEGER NOT NULL DEFAULT 0,
+  "spec" TEXT,
+  "concurrent" BOOLEAN,
   "update_at" BIGINT NOT NULL DEFAULT 0,
   UNIQUE ("task")
 )`, stateTable),
@@ -252,28 +282,30 @@ func (t *taskStore) migrate() error {
 			return fmt.Errorf("create worker task table failed: %w", err)
 		}
 	}
-	return t.ensureLogOutputColumn(dialect)
+	outputType := "TEXT"
+	if dialect == "mysql" {
+		outputType = "LONGTEXT COMMENT '执行输出'"
+	}
+	for _, column := range []struct{ table, name, definition string }{
+		{t.logTable, "output", outputType},
+		{t.stateTable, "spec", "TEXT"},
+		{t.stateTable, "concurrent", "BOOLEAN"},
+	} {
+		if err := t.ensureColumn(column.table, column.name, column.definition); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// ensureLogOutputColumn 为已存在的日志表补充 output 列（兼容旧版本建的表）
-func (t *taskStore) ensureLogOutputColumn(dialect string) error {
-	table := t.db.Table(t.logTable)
-	if table.Migrator().HasColumn(t.logTable, "output") {
+func (t *taskStore) ensureColumn(table, name, definition string) error {
+	migrator := t.db.Migrator()
+	if migrator.HasColumn(table, name) {
 		return nil
 	}
-	var alter string
-	switch dialect {
-	case "mysql":
-		alter = fmt.Sprintf("ALTER TABLE %s ADD COLUMN `output` longtext COMMENT '执行输出'", t.quote(t.logTable))
-	case "postgres":
-		alter = fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT", t.quote(t.logTable), t.quote("output"))
-	case "sqlite":
-		alter = fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s TEXT", t.quote(t.logTable), t.quote("output"))
-	default:
-		return nil
-	}
-	if err := t.db.Exec(alter).Error; err != nil {
-		return fmt.Errorf("add worker task log output column failed: %w", err)
+	alter := fmt.Sprintf("ALTER TABLE %s ADD COLUMN %s %s", t.quote(table), t.quote(name), definition)
+	if err := t.db.Exec(alter).Error; err != nil && !migrator.HasColumn(table, name) {
+		return fmt.Errorf("add %s.%s column failed: %w", table, name, err)
 	}
 	return nil
 }
@@ -322,32 +354,72 @@ func (t *taskStore) QueryLogs(ctx context.Context, q LogQuery) ([]TaskLog, int64
 	return logs, total, nil
 }
 
-// LoadStates 读取所有任务的启停状态（任务名 → 是否启用）
-func (t *taskStore) LoadStates(ctx context.Context) (map[string]bool, error) {
-	rows := make([]TaskState, 0)
-	if err := t.db.WithContext(ctx).Table(t.stateTable).Find(&rows).Error; err != nil {
-		return nil, err
+// syncTasks 补齐常驻任务设置，并清理已从命令注册表移除的任务状态。
+func (t *taskStore) syncTasks(ctx context.Context, tasks map[string]TaskConfig, commands map[string]struct{}) error {
+	seeds := make([]TaskState, 0, len(tasks))
+	for name, config := range tasks {
+		seeds = append(seeds, newTaskState(name, config))
 	}
-	states := make(map[string]bool, len(rows))
-	for _, row := range rows {
-		states[row.Task] = row.Enabled == 1
-	}
-	return states, nil
+	sort.Slice(seeds, func(i, j int) bool { return seeds[i].Task < seeds[j].Task })
+	return t.db.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if len(seeds) != 0 {
+			conflict := clause.OnConflict{Columns: []clause.Column{{Name: "task"}}, DoNothing: true}
+			if err := tx.Table(t.stateTable).Clauses(conflict).CreateInBatches(&seeds, 100).Error; err != nil {
+				return err
+			}
+		}
+		var states []TaskState
+		if err := tx.Table(t.stateTable).Order("task").Find(&states).Error; err != nil {
+			return err
+		}
+		var removedIDs []uint64
+		for _, state := range states {
+			config, scheduled := tasks[state.Task]
+			if !scheduled {
+				if _, registered := commands[state.Task]; !registered {
+					removedIDs = append(removedIDs, state.ID)
+				}
+				continue
+			}
+			if state.Spec == nil {
+				if err := t.fillTaskField(tx, state.Task, "spec", config.Spec); err != nil {
+					return err
+				}
+			}
+			if state.Concurrent == nil {
+				if err := t.fillTaskField(tx, state.Task, "concurrent", config.Concurrent); err != nil {
+					return err
+				}
+			}
+			tasks[state.Task] = state.apply(config)
+		}
+		for ids := range slices.Chunk(removedIDs, 100) {
+			if err := tx.Table(t.stateTable).Where("id IN ?", ids).Delete(&TaskState{}).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	})
 }
 
-// SaveState 保存任务启停状态（按任务名 upsert）
-func (t *taskStore) SaveState(ctx context.Context, task string, enabled bool) error {
-	row := TaskState{
-		Task:     task,
-		UpdateAt: time.Now().Unix(),
-	}
-	if enabled {
-		row.Enabled = 1
-	}
+func (t *taskStore) fillTaskField(tx *gorm.DB, task, column string, value any) error {
+	return tx.Table(t.stateTable).Where("task = ?", task).
+		Where(t.quote(column)+" IS NULL").UpdateColumn(column, value).Error
+}
+
+func (t *taskStore) loadTask(ctx context.Context, name string) (TaskState, error) {
+	var state TaskState
+	err := t.db.WithContext(ctx).Table(t.stateTable).Where("task = ?", name).Take(&state).Error
+	return state, err
+}
+
+// saveTask 保存单次修改后的完整调度设置。
+func (t *taskStore) saveTask(ctx context.Context, name string, config TaskConfig) error {
+	state := newTaskState(name, config)
 	return t.db.WithContext(ctx).Table(t.stateTable).Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "task"}},
-		DoUpdates: clause.Assignments(map[string]any{"enabled": row.Enabled, "update_at": row.UpdateAt}),
-	}).Create(&row).Error
+		DoUpdates: clause.AssignmentColumns([]string{"spec", "enabled", "concurrent", "update_at"}),
+	}).Create(&state).Error
 }
 
 // CleanupLogs 删除 create_at 早于 before 的执行日志

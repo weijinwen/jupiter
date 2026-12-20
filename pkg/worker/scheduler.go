@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"runtime/debug"
 	"sort"
+	"strings"
 	"sync"
 	"time"
 
@@ -29,6 +30,7 @@ import (
 	"github.com/weijinwen/jupiter/pkg/core/hooks"
 	"github.com/weijinwen/jupiter/pkg/xlog"
 	"go.uber.org/zap"
+	"gorm.io/gorm"
 )
 
 // defaultStopTimeout 调度器停止时等待在跑任务的默认上限
@@ -46,6 +48,7 @@ const (
 
 // resolveSchedulerCommand 解析当前命令行模式，测试可替换
 var resolveSchedulerCommand = resolveCommand
+var errTaskStore = errors.New("worker task store error")
 
 // SchedulerConfig 常驻调度器配置，对应 [jupiter.cron.worker]
 type SchedulerConfig struct {
@@ -57,8 +60,8 @@ type SchedulerConfig struct {
 	ImmediatelyRun bool `json:"immediatelyRun" toml:"immediatelyRun"`
 	// StopTimeout 停止时等待在跑任务的上限，默认 10s
 	StopTimeout time.Duration `json:"stopTimeout" toml:"stopTimeout"`
-	// Store 任务日志与启停状态使用的 gorm 数据源名（[jupiter.database.<name>]）；
-	// 为空时不落库，启停状态仅保留在内存中
+	// Store 任务日志与调度设置使用的 gorm 数据源名（[jupiter.database.<name>]）。
+	// 为空时调度设置仅保留在内存中。
 	Store string `json:"store" toml:"store"`
 	// TablePrefix 日志表与状态表的表名前缀，默认 m_
 	TablePrefix string `json:"tablePrefix" toml:"tablePrefix"`
@@ -81,6 +84,13 @@ type TaskConfig struct {
 // enabled 返回任务是否启用，未显式配置时默认启用
 func (c TaskConfig) enabled() bool {
 	return c.Enable == nil || *c.Enable
+}
+
+// TaskUpdate 修改常驻任务的调度设置。nil 字段沿用当前值。
+type TaskUpdate struct {
+	Spec       *string `json:"spec"`
+	Enabled    *bool   `json:"enabled"`
+	Concurrent *bool   `json:"concurrent"`
 }
 
 // TaskInfo 调度任务信息，供管理接口展示
@@ -123,16 +133,14 @@ type Scheduler struct {
 	config *SchedulerConfig
 	logger *zap.Logger
 
-	// controlMu serializes startup and task state updates, including persistence.
+	// controlMu 串行化启动同步和管理修改，包括写库。
 	controlMu sync.Mutex
 	mu        sync.Mutex
 	cron      *cron.Cron
-	locks     map[string]*sync.Mutex
-	entries   map[string]cron.EntryID
-	tasks     map[string]TaskConfig
-	// dbStates 从存储加载的任务级启停状态（优先级高于代码/TOML 默认值）
-	dbStates map[string]bool
-	// store 日志与启停状态存储，nil 表示未配置数据源（内存态）
+	entries   map[string]*scheduledTask
+	settings  map[string]TaskConfig
+	running   map[string]int
+	// store 日志与调度设置存储。
 	store      *taskStore
 	storeTried bool
 	baseCtx    context.Context
@@ -146,6 +154,10 @@ type Scheduler struct {
 	lastResults map[string]*TaskLog
 }
 
+type scheduledTask struct {
+	id cron.EntryID
+}
+
 // NewScheduler 创建调度器，不启动
 func NewScheduler(config *SchedulerConfig) *Scheduler {
 	if config == nil {
@@ -157,10 +169,9 @@ func NewScheduler(config *SchedulerConfig) *Scheduler {
 	return &Scheduler{
 		config:      config,
 		logger:      xlog.Jupiter(),
-		locks:       make(map[string]*sync.Mutex),
-		entries:     make(map[string]cron.EntryID),
-		tasks:       make(map[string]TaskConfig),
-		dbStates:    make(map[string]bool),
+		entries:     make(map[string]*scheduledTask),
+		settings:    make(map[string]TaskConfig),
+		running:     make(map[string]int),
 		lastResults: make(map[string]*TaskLog),
 	}
 }
@@ -173,7 +184,7 @@ func (s *Scheduler) newParser() cron.Parser {
 	return cron.NewParser(cron.Minute | cron.Hour | cron.Dom | cron.Month | cron.Dow | cron.Descriptor)
 }
 
-// initStore initializes storage for Start or SetEnabled with controlMu held.
+// initStore 在持有 controlMu 时初始化存储。
 func (s *Scheduler) initStore() *taskStore {
 	if s.storeTried {
 		return s.getStore()
@@ -244,40 +255,21 @@ func (s *Scheduler) Start() error {
 		return nil
 	}
 
-	parser := s.newParser()
-	c := cron.New(cron.WithLogger(cron.DiscardLogger))
-
-	// 加载存储中的启停状态，并合并启动前通过 SetEnabled 设置的内存状态（内存优先）
-	states := s.loadDBStates()
-	for k, v := range s.currentStates() {
-		states[k] = v
-	}
-
 	merged := s.mergeTasks()
-	locks := make(map[string]*sync.Mutex, len(merged))
-	entries := make(map[string]cron.EntryID, len(merged))
-	registeredTasks := make(map[string]TaskConfig, len(merged))
-	registered := 0
-	for name, task := range merged {
-		if !effectiveEnabled(name, task, states) {
-			s.logger.Info("cron task disabled", zap.String("task", name))
-			continue
+	commands := make(map[string]struct{})
+	for _, name := range registry.List() {
+		commands[name] = struct{}{}
+	}
+	for name := range merged {
+		if _, ok := commands[name]; !ok {
+			s.logger.Error("cron task command not registered", zap.String("task", name))
+			delete(merged, name)
 		}
-		schedule, err := parseTask(parser, name, task)
-		if err != nil {
-			s.logger.Error("cron task invalid", zap.String("task", name), zap.String("spec", task.Spec), xlog.FieldErr(err))
-			continue
+	}
+	if store := s.initStore(); store != nil {
+		if err := store.syncTasks(context.Background(), merged, commands); err != nil {
+			return fmt.Errorf("sync worker task settings: %w", err)
 		}
-
-		entryID := c.Schedule(schedule, cron.FuncJob(func() {
-			s.runTask(name, task, TaskTriggerCron)
-		}))
-		locks[name] = &sync.Mutex{}
-		entries[name] = entryID
-		registeredTasks[name] = task
-		registered++
-		s.logger.Info("cron task registered",
-			zap.String("task", name), zap.String("spec", task.Spec))
 	}
 
 	s.mu.Lock()
@@ -285,14 +277,31 @@ func (s *Scheduler) Start() error {
 		s.mu.Unlock()
 		return errors.New("scheduler already stopped")
 	}
-	s.cron = c
-	s.locks = locks
-	s.entries = entries
-	s.tasks = registeredTasks
-	s.dbStates = states
+	if s.store == nil {
+		for name, task := range s.settings {
+			if _, ok := merged[name]; ok {
+				merged[name] = task
+			}
+		}
+	}
+	s.settings = merged
+	s.cron = cron.New(cron.WithLogger(cron.DiscardLogger))
+	parser := s.newParser()
+	for name, task := range merged {
+		if !task.enabled() {
+			continue
+		}
+		schedule, err := parseTask(parser, task.Spec)
+		if err != nil {
+			s.logger.Error("cron task invalid", zap.String("task", name), zap.String("spec", task.Spec), xlog.FieldErr(err))
+			continue
+		}
+		s.attachTaskLocked(name, schedule)
+	}
 	s.baseCtx, s.cancel = context.WithCancel(context.Background())
-	c.Start()
+	s.cron.Start()
 	s.started = true
+	registered := len(s.entries)
 	s.mu.Unlock()
 
 	if registered == 0 {
@@ -306,52 +315,20 @@ func (s *Scheduler) Start() error {
 	return nil
 }
 
-// parseTask 校验任务命令并解析调度表达式。
-func parseTask(parser cron.Parser, name string, task TaskConfig) (cron.Schedule, error) {
-	if _, ok := registry.Get(name); !ok {
-		return nil, errors.New("command not registered")
-	}
-	if task.Spec == "" {
+func parseTask(parser cron.Parser, spec string) (cron.Schedule, error) {
+	spec = strings.TrimSpace(spec)
+	if spec == "" {
 		return nil, errors.New("spec is empty")
 	}
-	schedule, err := parser.Parse(task.Spec)
+	// robfig/cron v3.0.1 parsing assumes a space follows the timezone.
+	if (strings.HasPrefix(spec, "TZ=") || strings.HasPrefix(spec, "CRON_TZ=")) && !strings.Contains(spec, " ") {
+		return nil, errors.New("spec is missing a schedule after the timezone")
+	}
+	schedule, err := parser.Parse(spec)
 	if err != nil {
 		return nil, fmt.Errorf("spec invalid: %w", err)
 	}
 	return schedule, nil
-}
-
-// loadDBStates 从存储加载任务启停状态；存储不可用时返回空 map
-func (s *Scheduler) loadDBStates() map[string]bool {
-	store := s.initStore()
-	if store == nil {
-		return map[string]bool{}
-	}
-	states, err := store.LoadStates(context.Background())
-	if err != nil {
-		s.logger.Error("load worker task states failed", xlog.FieldErr(err))
-		return map[string]bool{}
-	}
-	return states
-}
-
-// currentStates 返回当前生效的任务级启停状态副本（内存态 + 已加载的存储状态）
-func (s *Scheduler) currentStates() map[string]bool {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	states := make(map[string]bool, len(s.dbStates))
-	for k, v := range s.dbStates {
-		states[k] = v
-	}
-	return states
-}
-
-// effectiveEnabled 计算任务最终是否启用：存储状态优先，其次代码/TOML 默认值
-func effectiveEnabled(name string, task TaskConfig, states map[string]bool) bool {
-	if v, ok := states[name]; ok {
-		return v
-	}
-	return task.enabled()
 }
 
 // mergeTasks 合并两个任务来源：
@@ -390,14 +367,9 @@ func (s *Scheduler) mergeTasks() map[string]TaskConfig {
 // immediatelyRun 异步立即触发每个已注册任务一次，受并发跳过规则约束
 func (s *Scheduler) immediatelyRun() {
 	s.mu.Lock()
-	tasks := make(map[string]TaskConfig, len(s.tasks))
-	for name, task := range s.tasks {
-		tasks[name] = task
-	}
-	s.mu.Unlock()
-
-	for name, task := range tasks {
-		go s.runTask(name, task, TaskTriggerImmediately)
+	defer s.mu.Unlock()
+	for name, entry := range s.entries {
+		go s.runTask(name, TaskTriggerImmediately, entry)
 	}
 }
 
@@ -449,7 +421,7 @@ func (s *Scheduler) Stop() {
 }
 
 // runTask 执行一次任务，处理并发跳过、超时、panic 与上下文取消，并记录执行日志
-func (s *Scheduler) runTask(name string, task TaskConfig, trigger string) {
+func (s *Scheduler) runTask(name, trigger string, entry *scheduledTask) {
 	start := time.Now()
 
 	s.mu.Lock()
@@ -457,33 +429,34 @@ func (s *Scheduler) runTask(name string, task TaskConfig, trigger string) {
 		s.mu.Unlock()
 		return
 	}
-	if _, scheduled := s.entries[name]; trigger != TaskTriggerManual && !scheduled {
+	if trigger != TaskTriggerManual && (entry == nil || s.entries[name] != entry) {
 		s.mu.Unlock()
 		return
 	}
 	baseCtx := s.baseCtx
-	lock := s.locks[name]
-	if lock == nil {
-		// 手动触发的一次性命令等未挂 cron 的任务：按需创建锁
-		lock = &sync.Mutex{}
-		if s.locks == nil {
-			s.locks = make(map[string]*sync.Mutex)
-		}
-		s.locks[name] = lock
+	task, ok := s.settings[name]
+	if !ok {
+		task = s.config.Tasks[name]
+	}
+	skipped := !task.Concurrent && s.running[name] > 0
+	if !skipped {
+		s.running[name]++
 	}
 	// 与 stopped 检查同锁 Add，避免 Stop 的 Wait 与 Add 竞争
 	s.wg.Add(1)
 	s.mu.Unlock()
 	defer s.wg.Done()
 
-	if !task.Concurrent {
-		if !lock.TryLock() {
-			s.logger.Warn("cron task skipped: previous run still in progress", zap.String("task", name))
-			s.recordLog(name, trigger, TaskStatusSkipped, start, "previous run still in progress", "")
-			return
-		}
-		defer lock.Unlock()
+	if skipped {
+		s.logger.Warn("cron task skipped: previous run still in progress", zap.String("task", name))
+		s.recordLog(name, trigger, TaskStatusSkipped, start, "previous run still in progress", "")
+		return
 	}
+	defer func() {
+		s.mu.Lock()
+		s.running[name]--
+		s.mu.Unlock()
+	}()
 
 	ctx := baseCtx
 	if ctx == nil {
@@ -562,19 +535,13 @@ func (s *Scheduler) recordLog(name, trigger, status string, start time.Time, err
 
 // Tasks 返回全部已注册命令及其调度信息（管理接口使用）
 func (s *Scheduler) Tasks() []TaskInfo {
-	states := s.currentStates()
-	s.mu.Lock()
-	lastResults := make(map[string]*TaskLog, len(s.lastResults))
-	for k, v := range s.lastResults {
-		lastResults[k] = v
-	}
-	s.mu.Unlock()
-
 	residents := registry.residentSpecs()
 	merged := s.mergeTasks()
 	names := registry.List()
 	sort.Strings(names)
 
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	infos := make([]TaskInfo, 0, len(names))
 	for _, name := range names {
 		info := TaskInfo{
@@ -583,36 +550,27 @@ func (s *Scheduler) Tasks() []TaskInfo {
 			Enabled: false,
 			Source:  TaskSourceCode,
 		}
-		codeSpec, isResident := residents[name]
-		tomlCfg, hasTOML := s.config.Tasks[name]
-
-		switch {
-		case isResident:
+		_, isResident := residents[name]
+		_, hasTOML := s.config.Tasks[name]
+		if task, ok := merged[name]; ok {
 			info.Type = TaskTypeResident
-			info.Spec = codeSpec
-			info.Source = TaskSourceCode
-			if hasTOML {
+			switch {
+			case isResident && hasTOML:
 				info.Source = TaskSourceCodeTOML
-				if tomlCfg.Spec != "" {
-					info.Spec = tomlCfg.Spec
-				}
+			case hasTOML:
+				info.Source = TaskSourceTOML
 			}
-		case hasTOML:
-			// 一次性命令通过 TOML 补充为常驻任务
-			info.Type = TaskTypeResident
-			info.Spec = tomlCfg.Spec
-			info.Source = TaskSourceTOML
-		}
-
-		if info.Type == TaskTypeResident {
-			task := merged[name]
-			info.Enabled = effectiveEnabled(name, task, states)
+			if current, ok := s.settings[name]; ok {
+				task = current
+			}
+			info.Spec = task.Spec
+			info.Enabled = task.enabled()
 			info.Concurrent = task.Concurrent
 			if task.Timeout > 0 {
 				info.Timeout = task.Timeout.String()
 			}
 		}
-		if lr, ok := lastResults[name]; ok {
+		if lr, ok := s.lastResults[name]; ok {
 			snapshot := *lr
 			info.LastRun = &snapshot
 		}
@@ -621,22 +579,36 @@ func (s *Scheduler) Tasks() []TaskInfo {
 	return infos
 }
 
-// SetEnabled 开启或关闭某个可调度任务：更新存储状态（若已配置 store）并立即生效。
-// 任务必须是常驻任务（RegisterResident 注册或 TOML tasks.* 配置），一次性命令不可切换。
+// SetEnabled 启用或暂停常驻任务。
 func (s *Scheduler) SetEnabled(name string, enabled bool) error {
+	return s.UpdateTask(context.Background(), name, TaskUpdate{Enabled: &enabled})
+}
+
+// UpdateTask 保存常驻任务的调度设置，并将修改应用到当前调度器。
+func (s *Scheduler) UpdateTask(ctx context.Context, name string, update TaskUpdate) error {
 	if !s.config.Enable {
 		return errors.New("cron scheduler disabled")
+	}
+	if update.Spec == nil && update.Enabled == nil && update.Concurrent == nil {
+		return errors.New("spec, enabled, or concurrent is required")
 	}
 
 	s.controlMu.Lock()
 	defer s.controlMu.Unlock()
 
+	task, ok := s.mergeTasks()[name]
+	if _, registered := registry.Get(name); !ok || !registered {
+		return fmt.Errorf("task is not schedulable: %s", name)
+	}
 	s.mu.Lock()
 	if s.stopped {
 		s.mu.Unlock()
 		return errors.New("cron scheduler stopped")
 	}
 	started := s.started
+	if current, ok := s.settings[name]; ok {
+		task = current
+	}
 	if started {
 		s.wg.Add(1)
 		defer s.wg.Done()
@@ -651,69 +623,79 @@ func (s *Scheduler) SetEnabled(name string, enabled bool) error {
 		}
 	}
 
-	merged := s.mergeTasks()
-	task, ok := merged[name]
-	if !ok {
-		return fmt.Errorf("task is not schedulable: %s", name)
+	store := s.initStore()
+	if s.config.Store != "" && store == nil {
+		return fmt.Errorf("%w: configured datasource %q is unavailable", errTaskStore, s.config.Store)
+	}
+	if store != nil && !started {
+		state, err := store.loadTask(ctx, name)
+		switch {
+		case err == nil:
+			task = state.apply(task)
+		case !errors.Is(err, gorm.ErrRecordNotFound):
+			return fmt.Errorf("%w: load settings: %w", errTaskStore, err)
+		}
 	}
 
+	previousSpec := task.Spec
+	if update.Spec != nil {
+		task.Spec = strings.TrimSpace(*update.Spec)
+	}
+	if update.Enabled != nil {
+		enabled := *update.Enabled
+		task.Enable = &enabled
+	}
+	if update.Concurrent != nil {
+		task.Concurrent = *update.Concurrent
+	}
 	var schedule cron.Schedule
-	if enabled {
+	if task.enabled() || update.Spec != nil {
 		var err error
-		schedule, err = parseTask(s.newParser(), name, task)
+		schedule, err = parseTask(s.newParser(), task.Spec)
 		if err != nil {
 			return fmt.Errorf("task %s: %w", name, err)
 		}
 	}
 
-	store := s.initStore()
 	if store != nil {
-		if err := store.SaveState(context.Background(), name, enabled); err != nil {
-			return fmt.Errorf("save task state failed: %w", err)
+		if err := store.saveTask(ctx, name, task); err != nil {
+			return fmt.Errorf("%w: save settings: %w", errTaskStore, err)
 		}
 	}
 
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dbStates[name] = enabled
+	s.settings[name] = task
 	if !started || s.stopped {
 		return nil
 	}
-	if enabled {
-		s.attachTaskLocked(name, task, schedule)
-	} else {
+	if !task.enabled() || previousSpec != task.Spec {
 		s.detachTaskLocked(name)
+	}
+	if task.enabled() && s.entries[name] == nil {
+		s.attachTaskLocked(name, schedule)
 	}
 	return nil
 }
 
 // attachTaskLocked adds a task to the running cron loop with mu held.
-func (s *Scheduler) attachTaskLocked(name string, task TaskConfig, schedule cron.Schedule) {
-	if _, exists := s.entries[name]; exists {
-		return
-	}
-
-	entryID := s.cron.Schedule(schedule, cron.FuncJob(func() {
-		s.runTask(name, task, TaskTriggerCron)
+func (s *Scheduler) attachTaskLocked(name string, schedule cron.Schedule) {
+	entry := &scheduledTask{}
+	entry.id = s.cron.Schedule(schedule, cron.FuncJob(func() {
+		s.runTask(name, TaskTriggerCron, entry)
 	}))
-	if s.locks[name] == nil {
-		s.locks[name] = &sync.Mutex{}
-	}
-	s.entries[name] = entryID
-	s.tasks[name] = task
-	s.logger.Info("cron task enabled", zap.String("task", name), zap.String("spec", task.Spec))
+	s.entries[name] = entry
+	s.logger.Info("cron task scheduled", zap.String("task", name), zap.String("spec", s.settings[name].Spec))
 }
 
 // detachTaskLocked removes a task from the running cron loop with mu held.
 func (s *Scheduler) detachTaskLocked(name string) {
-	entryID, exists := s.entries[name]
+	entry, exists := s.entries[name]
 	if !exists {
 		return
 	}
-	s.cron.Remove(entryID)
+	s.cron.Remove(entry.id)
 	delete(s.entries, name)
-	delete(s.tasks, name)
-	s.logger.Info("cron task disabled", zap.String("task", name))
 }
 
 // RunOnce 手动触发任意已注册命令一次（异步执行，立即返回）。
@@ -726,9 +708,7 @@ func (s *Scheduler) RunOnce(name string) error {
 		return errors.New("cron scheduler not started")
 	}
 
-	merged := s.mergeTasks()
-	task := merged[name] // 未在调度配置中的一次性命令取零值（不并发、不限时）
-	go s.runTask(name, task, TaskTriggerManual)
+	go s.runTask(name, TaskTriggerManual, nil)
 	return nil
 }
 

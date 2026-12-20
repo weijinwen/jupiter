@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -95,6 +96,71 @@ func TestGovernorEnableEndpoint(t *testing.T) {
 	assert.Equal(t, http.StatusBadRequest, rec.Code)
 }
 
+func TestGovernorUpdateTaskPersistsScheduleAndAppliesImmediately(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+	cfg := &SchedulerConfig{Enable: true, Store: registerTestDB(t)}
+	var calls atomic.Int32
+	RegisterResident(&testCommand{name: "editable", fn: func(context.Context) error {
+		calls.Add(1)
+		return nil
+	}}, farSpec)
+	s := startScheduler(t, cfg)
+	withDefaultScheduler(t, s)
+	mux := http.NewServeMux()
+	RegisterGovernorHandlers(func(route string, handler http.HandlerFunc) { mux.Handle(route, handler) })
+	post := func(body string) int {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodPost, "/worker/tasks/update", bytes.NewBufferString(body)))
+		return rec.Code
+	}
+
+	before := s.entries["editable"]
+	require.Equal(t, http.StatusOK, post(`{"task":"editable","spec":"30 0 1 1 *","concurrent":true}`))
+	after := s.entries["editable"]
+	require.NotSame(t, before, after)
+	require.False(t, s.cron.Entry(before.id).Valid())
+	next := s.cron.Entry(after.id).Next
+	require.False(t, next.IsZero())
+	assert.Equal(t, 30, next.Minute())
+	s.runTask("editable", TaskTriggerCron, before)
+	assert.Zero(t, calls.Load())
+
+	require.Equal(t, http.StatusBadRequest, post(`{"task":"editable","spec":"CRON_TZ=UTC","enabled":false}`))
+	require.Equal(t, http.StatusBadRequest, post(`{"task":"editable"}`))
+	assert.Same(t, after, s.entries["editable"])
+
+	db := s.getStore().db
+	callbacks := db.Callback().Create()
+	require.NoError(t, callbacks.Before("gorm:create").Register("test_worker_save_failed", func(tx *gorm.DB) {
+		_ = tx.AddError(errors.New("write failed"))
+	}))
+	assert.Equal(t, http.StatusInternalServerError, post(`{"task":"editable","enabled":false}`))
+	require.NoError(t, callbacks.Remove("test_worker_save_failed"))
+	assert.Same(t, after, s.entries["editable"])
+	assert.True(t, s.Tasks()[0].Enabled)
+
+	require.Equal(t, http.StatusOK, post(`{"task":"editable","enabled":false}`))
+	assert.NotContains(t, s.entries, "editable")
+	state, err := s.getStore().loadTask(context.Background(), "editable")
+	require.NoError(t, err)
+	require.NotNil(t, state.Spec)
+	require.NotNil(t, state.Concurrent)
+	assert.Equal(t, "30 0 1 1 *", *state.Spec)
+	assert.True(t, *state.Concurrent)
+	assert.Zero(t, state.Enabled)
+
+	s.Stop()
+	restarted := startScheduler(t, cfg)
+	info := restarted.Tasks()[0]
+	assert.Equal(t, "30 0 1 1 *", info.Spec)
+	assert.True(t, info.Concurrent)
+	assert.False(t, info.Enabled)
+	assert.NotContains(t, restarted.entries, "editable")
+	require.NoError(t, restarted.SetEnabled("editable", true))
+	assert.Contains(t, restarted.entries, "editable")
+}
+
 func TestGovernorRunEndpoint(t *testing.T) {
 	withNoCommand(t)
 	resetRegistry(t)
@@ -132,7 +198,7 @@ func TestGovernorLogsEndpoint(t *testing.T) {
 	s := startScheduler(t, &SchedulerConfig{Enable: true, Store: dsnName})
 	withDefaultScheduler(t, s)
 
-	s.runTask("logged", TaskConfig{Spec: "@every 10s"}, TaskTriggerManual)
+	s.runTask("logged", TaskTriggerManual, nil)
 
 	rec := httptest.NewRecorder()
 	handleLogs(rec, httptest.NewRequest(http.MethodGet, "/worker/logs?task=logged&page=1&pageSize=10", nil))

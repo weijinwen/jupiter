@@ -106,14 +106,22 @@ func TestTaskStoreStatesAndTablePrefix(t *testing.T) {
 	assert.Equal(t, "custom_worker_task_states", store.stateTable)
 
 	ctx := context.Background()
-	require.NoError(t, store.SaveState(ctx, "a", false))
-	require.NoError(t, store.SaveState(ctx, "b", true))
+	require.NoError(t, store.saveTask(ctx, "a", TaskConfig{Enable: boolPtr(false)}))
+	require.NoError(t, store.saveTask(ctx, "b", TaskConfig{}))
 	// 再次保存同一任务应更新而非重复插入
-	require.NoError(t, store.SaveState(ctx, "a", true))
+	require.NoError(t, store.saveTask(ctx, "a", TaskConfig{Spec: farSpec, Concurrent: true}))
 
-	states, err := store.LoadStates(ctx)
+	var states []TaskState
+	err = store.db.Table(store.stateTable).Order("task").Find(&states).Error
 	require.NoError(t, err)
-	assert.Equal(t, map[string]bool{"a": true, "b": true}, states)
+	require.Len(t, states, 2)
+	assert.Equal(t, "a", states[0].Task)
+	assert.Equal(t, int8(1), states[0].Enabled)
+	require.NotNil(t, states[0].Spec)
+	require.NotNil(t, states[0].Concurrent)
+	assert.Equal(t, farSpec, *states[0].Spec)
+	assert.True(t, *states[0].Concurrent)
+	assert.Equal(t, "b", states[1].Task)
 }
 
 func TestNewTaskStoreMissingDatasource(t *testing.T) {
@@ -159,6 +167,90 @@ func TestTaskStoreMigrateAddsOutputColumnToLegacyTable(t *testing.T) {
 	require.Equal(t, int64(1), total)
 	require.Len(t, logs, 1)
 	assert.Equal(t, "line1\nline2\n", logs[0].Output)
+}
+
+func TestSchedulerSyncsNewAndLegacyTaskRows(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+	dsn := registerTestDB(t)
+	key := constant.ConfigKey("database." + dsn)
+	val, _ := singleton.Load(constant.ModuleStoreGorm, key)
+	db := val.(*gorm.DB)
+	require.NoError(t, db.Exec(`CREATE TABLE m_worker_task_states (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  task VARCHAR(128) NOT NULL UNIQUE,
+  enabled INTEGER NOT NULL DEFAULT 0,
+  update_at BIGINT NOT NULL DEFAULT 0
+)`).Error)
+	require.NoError(t, db.Exec(`INSERT INTO m_worker_task_states(task, enabled, update_at) VALUES ('legacy', 0, 42)`).Error)
+	run := func(context.Context) error { return nil }
+	RegisterResident(&testCommand{name: "legacy", fn: run}, farSpec)
+	RegisterResident(&testCommand{name: "new", fn: run}, farSpec)
+	RegisterFunc("fromTOML", run)
+	RegisterFunc("manual", run)
+	s := startScheduler(t, &SchedulerConfig{Enable: true, Store: dsn, Tasks: map[string]TaskConfig{
+		"legacy":   {Concurrent: true},
+		"fromTOML": {Spec: farSpec, Enable: boolPtr(false)},
+		"missing":  {Spec: farSpec},
+	}})
+	assert.Contains(t, s.entries, "new")
+	assert.NotContains(t, s.entries, "legacy")
+	assert.NotContains(t, s.entries, "fromTOML")
+
+	var states []TaskState
+	require.NoError(t, db.Table(s.getStore().stateTable).Order("task").Find(&states).Error)
+	require.Len(t, states, 3)
+	for _, state := range states {
+		require.NotNil(t, state.Spec)
+		assert.Equal(t, farSpec, *state.Spec)
+		require.NotNil(t, state.Concurrent)
+	}
+	assert.Equal(t, "fromTOML", states[0].Task)
+	assert.Zero(t, states[0].Enabled)
+	assert.Equal(t, "legacy", states[1].Task)
+	assert.Zero(t, states[1].Enabled)
+	assert.True(t, *states[1].Concurrent)
+	assert.Equal(t, int64(42), states[1].UpdateAt)
+	assert.Equal(t, "new", states[2].Task)
+	assert.Equal(t, int8(1), states[2].Enabled)
+	assert.False(t, *states[2].Concurrent)
+}
+
+func TestSchedulerRemovesUnregisteredTaskStatesAndKeepsLogs(t *testing.T) {
+	withNoCommand(t)
+	resetRegistry(t)
+	ctx := context.Background()
+	cfg := &SchedulerConfig{Enable: true, Store: registerTestDB(t), Tasks: map[string]TaskConfig{
+		"removed": {Spec: farSpec},
+	}}
+	run := func(context.Context) error { return nil }
+	RegisterFunc("removed", run)
+	RegisterResident(&testCommand{name: "kept", fn: run}, farSpec)
+
+	s := startScheduler(t, cfg)
+	s.runTask("removed", TaskTriggerManual, nil)
+	require.NoError(t, s.SetEnabled("kept", false))
+	s.Stop()
+
+	resetRegistry(t)
+	RegisterResident(&testCommand{name: "kept", fn: run}, farSpec)
+	restarted := startScheduler(t, cfg)
+	_, err := restarted.getStore().loadTask(ctx, "removed")
+	require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+	state, err := restarted.getStore().loadTask(ctx, "kept")
+	require.NoError(t, err)
+	assert.Zero(t, state.Enabled)
+	restarted.Stop()
+
+	resetRegistry(t)
+	empty := startScheduler(t, cfg)
+	var count int64
+	require.NoError(t, empty.getStore().db.Table(empty.getStore().stateTable).Count(&count).Error)
+	assert.Zero(t, count)
+	logs, _, err := empty.Logs(ctx, LogQuery{Task: "removed"})
+	require.NoError(t, err)
+	require.Len(t, logs, 1)
+	assert.Equal(t, TaskStatusSuccess, logs[0].Status)
 }
 
 func TestTaskOutputAddsNewlinePerWrite(t *testing.T) {

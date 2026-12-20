@@ -17,6 +17,7 @@ package worker
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -145,11 +146,52 @@ func handleTaskEnable(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "task and enabled are required")
 		return
 	}
-	if err := s.SetEnabled(req.Task, *req.Enabled); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := s.UpdateTask(ctx, req.Task, TaskUpdate{Enabled: req.Enabled}); err != nil {
+		writeTaskUpdateError(w, err)
 		return
 	}
 	writeOK(w, map[string]any{"task": req.Task, "enabled": *req.Enabled})
+}
+
+// handleTaskUpdate POST /worker/tasks/update 修改常驻任务的调度设置。
+func handleTaskUpdate(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost {
+		writeError(w, http.StatusMethodNotAllowed, "method not allowed")
+		return
+	}
+	s := currentScheduler(w)
+	if s == nil {
+		return
+	}
+	var req struct {
+		Task string `json:"task"`
+		TaskUpdate
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request body: "+err.Error())
+		return
+	}
+	if req.Task == "" {
+		writeError(w, http.StatusBadRequest, "task is required")
+		return
+	}
+	ctx, cancel := context.WithTimeout(r.Context(), 10*time.Second)
+	defer cancel()
+	if err := s.UpdateTask(ctx, req.Task, req.TaskUpdate); err != nil {
+		writeTaskUpdateError(w, err)
+		return
+	}
+	writeOK(w, map[string]any{"task": req.Task})
+}
+
+func writeTaskUpdateError(w http.ResponseWriter, err error) {
+	if errors.Is(err, errTaskStore) {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeError(w, http.StatusBadRequest, err.Error())
 }
 
 // runRequest POST /worker/tasks/run 请求体
@@ -188,5 +230,6 @@ func RegisterGovernorHandlers(register func(string, http.HandlerFunc)) {
 	register("/worker/tasks", handleTasks)
 	register("/worker/logs", handleLogs)
 	register("/worker/tasks/enable", handleTaskEnable)
+	register("/worker/tasks/update", handleTaskUpdate)
 	register("/worker/tasks/run", handleTaskRun)
 }

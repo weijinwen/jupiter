@@ -372,6 +372,7 @@ defer s.Stop()
 - `DefaultScheduler() *Scheduler`：返回生命周期钩子创建的全局调度器（未启动时为 `nil`）。
 - `Tasks() []TaskInfo`：列出全部已注册命令、类型、启用状态、spec、来源与上次执行结果。
 - `SetEnabled(name string, enabled bool) error`：开启/关闭可调度的常驻任务，立即生效。
+- `UpdateTask(ctx context.Context, name string, update TaskUpdate) error`：修改常驻任务的 `Spec`、`Enabled` 或 `Concurrent`。传入指针指定要修改的字段，`nil` 表示沿用当前值。
 - `RunOnce(name string) error`：手动触发任意已注册命令一次（异步，立即返回）。
 - `Logs(ctx, LogQuery)`：分页查询任务执行日志。
 - `Output(ctx context.Context) io.Writer`：返回当前任务执行的输出 Writer，任务内写入的内容随执行日志落库到 `output` 列；每次写入默认补一个换行（内容已以 `\n` 结尾时不重复补），便于页面按行展示；不在调度任务上下文中时返回 `io.Discard`。
@@ -398,7 +399,7 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 ## 日志存储与任务管理
 
-配置 `store` 后，调度器会把每次执行写入数据库，并暴露 governor 管理端点查看任务与启停。未配置 `store` 时自动降级为内存态：不建表、不落库，启停状态仅当前进程有效，日志只写文件。
+配置 `store` 后，调度器启动时自动把已注册的常驻任务同步到绑定数据源，每次执行也会写入日志表。通过 governor 可以查看任务、编辑执行时间、启用或暂停调度，以及设置同一任务能否并行。未配置 `store` 时，管理设置仅在当前进程有效。
 
 ### 配置
 
@@ -412,11 +413,13 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 启动时自动创建两张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
 
 - `<prefix>worker_task_logs`：执行日志，字段 `id, task, status, trigger_type, start_at, end_at, duration_ms, error, output, create_at`。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
-- `<prefix>worker_task_states`：任务启停状态，字段 `id, task, enabled, update_at`（`task` 唯一）。
+- `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补充 `spec` 和 `concurrent`，已有启停设置会保留。
 
 日志记录粒度：每次执行一条，`status` 取 `success` / `failed` / `panic` / `timeout` / `skipped`（并发跳过也记录）；`trigger_type` 取 `cron` / `immediately` / `manual`。
 
-启停状态优先级：数据库状态 > 代码/TOML 默认值，重启后保持；通过接口启停时立即生效（运行中增删 cron entry）。
+调度器启动时从表中读取 `spec`、`enabled` 和 `concurrent`，已有设置优先于代码和 TOML 默认值。启动同步会删除当前代码已不再注册的任务状态，执行日志继续保留。共用一个数据源的应用如果注册了不同的任务，应配置不同的 `tablePrefix`。
+
+直接修改表记录在调度器下次启动时读取。通过管理接口保存后，当前进程立即应用设置。暂停会停止后续定时触发，已经开始的执行会继续，仍可手动触发任务。关闭并行后，只要该任务还有正在进行的执行，新触发就会跳过。
 
 ### governor 管理端点
 
@@ -434,13 +437,18 @@ curl -X POST 'http://127.0.0.1:9093/worker/tasks/enable' \
     -H 'Content-Type: application/json' \
     -d '{"task":"aiPrintPoll","enabled":false}'
 
+# 修改执行时间和并行设置，可同时传入 enabled 启用或暂停
+curl -X POST 'http://127.0.0.1:9093/worker/tasks/update' \
+    -H 'Content-Type: application/json' \
+    -d '{"task":"aiPrintPoll","spec":"*/5 * * * *","concurrent":true}'
+
 # 手动触发任意已注册命令一次（异步执行，遵循并发跳过规则）
 curl -X POST 'http://127.0.0.1:9093/worker/tasks/run' \
     -H 'Content-Type: application/json' \
     -d '{"task":"aiPrintPoll"}'
 ```
 
-任务列表中的 `type`：`resident` 表示可常驻调度（`RegisterResident` 注册或 TOML `tasks.*` 配置），`oneshot` 表示一次性命令；`source` 为 `code` / `toml` / `code+toml`，标明配置来源。只有 `resident` 类型可启停，一次性命令只能手动触发。
+任务列表用 `resident` 标记常驻任务，`oneshot` 标记一次性命令。`source` 的值为 `code`、`toml` 或 `code+toml`，表示默认配置来源。只有常驻任务支持修改调度设置。更新请求至少包含 `spec`、`enabled`、`concurrent` 中的一个字段。省略的字段沿用当前值。
 
 ## 注意事项
 
@@ -451,7 +459,7 @@ curl -X POST 'http://127.0.0.1:9093/worker/tasks/run' \
 5. **命令执行依赖配置加载触发 `OnLoaded`**，命令行请携带 `--config=...`
 6. **常驻调度与一次性命令互斥**：本次以 `run <task>`、`migration:*` 或 `--cmd` 方式启动时不会启动常驻调度器；常驻调度器停止时不会调用 `os.Exit`，走正常优雅停止流程
 7. **任务日志存储需先配置 `store`**：`store` 指定的 gorm 数据源必须已初始化（应用里 `gorm.StdConfig(name).MustSingleton()` 之后才存在），否则调度器启动时记 Error 并降级为内存态，不阻塞启动
-8. **启停状态持久化**：配置 `store` 后，通过管理接口关闭的任务在重启后保持关闭（数据库状态优先于代码/TOML 默认值）；未配置 `store` 时启停状态仅当前进程有效
+8. **调度设置持久化**。配置 `store` 后，管理接口在数据库写入成功后应用修改。同步失败时调度器启动报错，运行期间写入失败时管理接口返回错误。
 
 ## 完整示例
 
