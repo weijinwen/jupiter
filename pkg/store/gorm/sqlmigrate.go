@@ -17,6 +17,7 @@ package gorm
 import (
 	"cmp"
 	"context"
+	"crypto/rand"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -314,6 +315,9 @@ type sqlMigrationTarget struct {
 	config    *Config
 	configErr error
 	files     []migrationFile
+	applied   []int64 // 按执行时间倒序，不含版本 0
+	change    migrationChange
+	batchID   string
 }
 
 func (t *sqlMigrationTarget) dialectLabel() string {
@@ -390,7 +394,8 @@ func resolveSQLMigration(name string) (*sqlMigrationTarget, error) {
 // 支持 migration:run / migration:status 后直接跟配置名，也兼容 run migration:run <name>。
 func migrationFilterArgs(subcommand string, args []string) []string {
 	switch subcommand {
-	case "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan":
+	case "migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
+		"migration:rollback", "migration:up-to", "migration:down-to", "migration:baseline", "migration:history", "migration:version":
 		return args
 	case "run":
 		if len(args) > 1 {
@@ -420,6 +425,11 @@ func RunSQLMigrations(ctx context.Context, names ...string) error {
 
 // runSQLMigrationsForNames 按配置名升序顺序执行；失败即停并在错误中列出未执行的数据源。
 func runSQLMigrationsForNames(ctx context.Context, names []string) error {
+	return executeMigrationChange(ctx, names, migrationChange{command: "run"})
+}
+
+func executeMigrationChange(ctx context.Context, names []string, change migrationChange) error {
+	batch := rand.Text()
 	targets := make([]*sqlMigrationTarget, 0, len(names))
 	for i, name := range names {
 		if err := ctx.Err(); err != nil {
@@ -432,6 +442,10 @@ func runSQLMigrationsForNames(ctx context.Context, names []string) error {
 			}
 			remaining := append(slices.Clone(names[:i]), names[i+1:]...)
 			return fmt.Errorf("sql migrate database %s: preflight: %w; remaining databases not executed: %s", name, err, strings.Join(remaining, ", "))
+		}
+		target.change, target.batchID = change, batch
+		if err := target.validateChange(ctx); err != nil {
+			return fmt.Errorf("sql migrate database %s: preflight: %w", name, err)
 		}
 		targets = append(targets, target)
 	}
@@ -505,10 +519,14 @@ func runSQLMigrationDatabase(ctx context.Context, target *sqlMigrationTarget) er
 	if err = store.ensure(ctx, sqlDB); err != nil {
 		return err
 	}
-	xlog.Jupiter().Info("sql migrate start", target.logFields()...)
-	results, err := provider.Up(ctx)
+	xlog.Jupiter().Info("sql migrate start", append(target.logFields(), zap.String("batch_id", target.batchID))...)
+	results, err := target.applyChange(ctx, sqlDB, provider, store)
 	if err != nil {
-		return err
+		return store.recordFailure(ctx, sqlDB, err)
+	}
+	if target.change.command == "baseline" {
+		xlog.Jupiter().Info("sql baseline recorded", append(target.logFields(), zap.Int64("version", target.change.version))...)
+		return nil
 	}
 	if len(results) == 0 {
 		xlog.Jupiter().Info("no pending sql migrations", target.logFields()...)
@@ -797,6 +815,11 @@ func (l gooseZapLogger) Fatalf(format string, v ...any) {
 }
 
 func init() {
+	for _, action := range []string{"rollback", "up-to", "down-to", "baseline", "version", "history"} {
+		worker.RegisterCLI("migration:"+action, func(ctx context.Context) error {
+			return runMigrationAction(ctx, os.Stdout, action, migrationCommandFilterArgs())
+		})
+	}
 	worker.RegisterCLI("migration:run", runSQLMigrationCommand)
 	worker.RegisterCLI("migration:create", func(ctx context.Context) error {
 		args := migrationCommandFilterArgs()

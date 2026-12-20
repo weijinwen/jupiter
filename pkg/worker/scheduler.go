@@ -83,6 +83,8 @@ type SchedulerConfig struct {
 	HostName string `json:"hostName" toml:"hostName"`
 	// TablePrefix 日志表与状态表的表名前缀，默认 m_
 	TablePrefix string `json:"tablePrefix" toml:"tablePrefix"`
+	// SchemaMode 控制任务表结构管理，支持 auto（默认）、validate、manual。
+	SchemaMode string `json:"schemaMode" toml:"schemaMode"`
 	// Tasks 任务名（即 worker 命令名）到调度配置的映射
 	Tasks map[string]TaskConfig `json:"tasks" toml:"tasks"`
 }
@@ -159,6 +161,7 @@ func DefaultSchedulerConfig() *SchedulerConfig {
 		SyncInterval:       5 * time.Second,
 		MaxOutputSize:      1 << 20,
 		StoreFailurePolicy: "stop",
+		SchemaMode:         "auto",
 	}
 }
 
@@ -288,24 +291,22 @@ func (s *Scheduler) newParser() cron.Parser {
 }
 
 // initStore 在持有 controlMu 时初始化存储。
-func (s *Scheduler) initStore() *taskStore {
+func (s *Scheduler) initStore() (*taskStore, error) {
 	if s.storeTried {
-		return s.getStore()
+		return s.getStore(), nil
+	}
+	if s.config.Store == "" {
+		return nil, nil
+	}
+	store, err := openTaskStore(s.config.Store, s.config.TablePrefix, s.config.SchemaMode)
+	if err != nil {
+		return nil, fmt.Errorf("%w: configured datasource %q is unavailable: %w", errTaskStore, s.config.Store, err)
 	}
 	s.storeTried = true
-	if s.config.Store == "" {
-		return nil
-	}
-	store, err := newTaskStore(s.config.Store, s.config.TablePrefix)
-	if err != nil {
-		s.logger.Error("init worker task store failed",
-			zap.String("store", s.config.Store), xlog.FieldErr(err))
-		return nil
-	}
 	s.mu.Lock()
 	s.store = store
 	s.mu.Unlock()
-	return store
+	return store, nil
 }
 
 // getStore 返回当前存储（可能为 nil）
@@ -784,9 +785,12 @@ func (s *Scheduler) changeTask(ctx context.Context, name string, update *TaskUpd
 		}
 	}
 
-	store := s.initStore()
-	if s.config.Store != "" && store == nil && s.config.StoreFailurePolicy != "memory" {
-		return fmt.Errorf("%w: configured datasource %q is unavailable", errTaskStore, s.config.Store)
+	if err := s.config.validateSchemaMode(); err != nil {
+		return err
+	}
+	store, initErr := s.initStore()
+	if initErr != nil && s.config.StoreFailurePolicy != "memory" {
+		return initErr
 	}
 	if store != nil && update != nil {
 		state, err := store.loadTask(ctx, name)

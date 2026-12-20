@@ -158,7 +158,8 @@ func TestSQLMigrationPlanRejectsEmptyHistory(t *testing.T) {
 }
 
 func TestSQLMigrationRestrictedToCLI(t *testing.T) {
-	for _, name := range []string{"migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan"} {
+	for _, name := range []string{"migration:run", "migration:status", "migration:create", "migration:validate", "migration:plan",
+		"migration:rollback", "migration:up-to", "migration:down-to", "migration:baseline", "migration:history", "migration:version"} {
 		require.Contains(t, worker.List(), name)
 		s := worker.NewScheduler(&worker.SchedulerConfig{Enable: true, Tasks: map[string]worker.TaskConfig{name: {Spec: "0 0 1 1 *"}}})
 		require.NoError(t, s.Start())

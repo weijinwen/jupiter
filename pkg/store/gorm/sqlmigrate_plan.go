@@ -7,7 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"slices"
 	"strings"
+	"time"
 
 	"github.com/pressly/goose/v3"
 	"github.com/pressly/goose/v3/database"
@@ -20,6 +22,27 @@ type checksumStore struct {
 	dialect goose.Dialect
 	table   string
 	files   map[int64]migrationFile
+	target  *sqlMigrationTarget
+	started time.Time
+	states  map[int64]string
+}
+
+// 触发器可以静默忽略写入。要求每次元数据变更恰好影响一行，否则回滚当前事务。
+type singleRowDB struct{ database.DBTxConn }
+
+func (db singleRowDB) ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error) {
+	result, err := db.DBTxConn.ExecContext(ctx, query, args...)
+	if err != nil {
+		return nil, err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return nil, err
+	}
+	if n != 1 {
+		return nil, fmt.Errorf("migration metadata write affected %d rows, expected 1", n)
+	}
+	return result, nil
 }
 
 func newChecksumStore(t *sqlMigrationTarget, dialect goose.Dialect) (*checksumStore, error) {
@@ -37,7 +60,7 @@ func newChecksumStore(t *sqlMigrationTarget, dialect goose.Dialect) (*checksumSt
 	if err != nil {
 		return nil, err
 	}
-	cs := &checksumStore{Store: store, dialect: dialect, table: name + "_checksums", files: make(map[int64]migrationFile)}
+	cs := &checksumStore{Store: store, dialect: dialect, table: name + "_checksums", files: make(map[int64]migrationFile), target: t}
 	for _, file := range t.files {
 		cs.files[file.version] = file
 	}
@@ -46,7 +69,10 @@ func newChecksumStore(t *sqlMigrationTarget, dialect goose.Dialect) (*checksumSt
 
 func (s *checksumStore) ensure(ctx context.Context, db database.DBTxConn) error {
 	_, err := db.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS "+s.table+" (version_id BIGINT PRIMARY KEY, checksum VARCHAR(64) NOT NULL)")
-	return err
+	if err != nil {
+		return err
+	}
+	return s.ensureAudit(ctx, db)
 }
 
 // 保留 Goose 对支持该能力的数据库的原生版本表探测。
@@ -59,36 +85,55 @@ func (s *checksumStore) TableExists(ctx context.Context, db database.DBTxConn) (
 
 func (s *checksumStore) Insert(ctx context.Context, db database.DBTxConn, req database.InsertRequest) error {
 	if req.Version == 0 {
-		return s.Store.Insert(ctx, db, req)
+		return s.Store.Insert(ctx, singleRowDB{db}, req)
 	}
-	// NO TRANSACTION 文件已在裸连接上执行完毕，仅对两条元数据写入开启事务。
+	return s.writeMetadata(ctx, db, req.Version, true)
+}
+
+// Delete 同步移除校验和，保留独立审计历史，允许下次重新升级。
+func (s *checksumStore) Delete(ctx context.Context, db database.DBTxConn, version int64) error {
+	return s.writeMetadata(ctx, db, version, false)
+}
+
+func (s *checksumStore) writeMetadata(ctx context.Context, db database.DBTxConn, version int64, up bool) error {
+	// NO TRANSACTION 的 SQL 已在裸连接上执行，仅对元数据写入开启事务。
 	if conn, ok := db.(*sql.Conn); ok {
 		tx, err := conn.BeginTx(ctx, nil)
 		if err != nil {
 			return err
 		}
 		defer tx.Rollback()
-		if err := s.insertVersion(ctx, tx, req); err != nil {
+		if err := s.writeMetadata(ctx, tx, version, up); err != nil {
 			return err
 		}
 		return tx.Commit()
 	}
-	return s.insertVersion(ctx, db, req)
-}
-
-func (s *checksumStore) insertVersion(ctx context.Context, db database.DBTxConn, req database.InsertRequest) error {
-	file, ok := s.files[req.Version]
+	file, ok := s.files[version]
 	if !ok {
-		return fmt.Errorf("unplanned migration %d", req.Version)
+		return fmt.Errorf("unplanned migration %d", version)
 	}
-	bind := "?, ?"
-	if s.dialect == goose.DialectPostgres {
-		bind = "$1, $2"
+	meta := singleRowDB{db}
+	if up {
+		if _, err := meta.ExecContext(ctx, "INSERT INTO "+s.table+" (version_id,checksum) VALUES ("+s.bind(2)+")", version, file.checksum); err != nil {
+			return err
+		}
+		if err := s.Store.Insert(ctx, meta, database.InsertRequest{Version: version}); err != nil {
+			return err
+		}
+	} else {
+		// 引入校验和之前的版本仅有 Goose 记录。
+		if s.states[version] != "unverified" {
+			if _, err := meta.ExecContext(ctx, "DELETE FROM "+s.table+" WHERE version_id = "+s.bind(1), version); err != nil {
+				return err
+			}
+		}
+		if err := s.Store.Delete(ctx, meta, version); err != nil {
+			return err
+		}
 	}
-	if _, err := db.ExecContext(ctx, "INSERT INTO "+s.table+" (version_id,checksum) VALUES ("+bind+")", req.Version, file.checksum); err != nil {
-		return err
-	}
-	return s.Store.Insert(ctx, db, req)
+	err := s.audit(ctx, db, file, time.Since(s.started), nil)
+	s.started = time.Now()
+	return err
 }
 
 func (s *checksumStore) readChecksums(ctx context.Context, db database.DBTxConn) (map[int64]string, error) {
@@ -118,9 +163,19 @@ func (s *checksumStore) check(ctx context.Context, db database.DBTxConn, history
 		return nil, err
 	}
 	states := map[int64]string{}
-	for _, row := range history {
+	// Goose 按写入顺序倒序读取，遇到 0 即停止降级。异常历史必须在执行第一条 SQL 前拒绝。
+	if len(history) > 0 && history[len(history)-1].Version != 0 {
+		return nil, errors.New("migration history must start with zero version")
+	}
+	for i, row := range history {
 		if row.Version == 0 {
+			if i != len(history)-1 {
+				return nil, errors.New("duplicate zero version in migration history")
+			}
 			continue
+		}
+		if _, ok := states[row.Version]; ok {
+			return nil, fmt.Errorf("duplicate migration history version %d", row.Version)
 		}
 		f, ok := s.files[row.Version]
 		if !ok {
@@ -148,8 +203,30 @@ func (s *checksumStore) ListMigrations(ctx context.Context, db database.DBTxConn
 	if err != nil {
 		return nil, err
 	}
-	_, err = s.check(ctx, db, history)
-	return history, err
+	if s.states, err = s.check(ctx, db, history); err != nil {
+		return nil, err
+	}
+	// 预检之后若其他部署已修改历史，不能把 rollback 转而应用到别的版本。
+	if s.target.change.command != "run" && !slices.Equal(appliedVersions(history), s.target.applied) {
+		return nil, errors.New("migration history changed after preflight")
+	}
+	if s.target.change.isDown() {
+		if err := s.checkBaseline(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	s.started = time.Now()
+	return history, nil
+}
+
+func appliedVersions(history []*database.ListMigrationsResult) []int64 {
+	var versions []int64
+	for _, item := range history {
+		if item.Version != 0 {
+			versions = append(versions, item.Version)
+		}
+	}
+	return versions
 }
 
 func planTarget(ctx context.Context, name string, w io.Writer) (*sqlMigrationTarget, error) {
@@ -184,6 +261,7 @@ func planTarget(ctx context.Context, name string, w io.Writer) (*sqlMigrationTar
 	if err != nil {
 		return nil, err
 	}
+	t.applied = appliedVersions(history)
 	var latest int64
 	for v := range states {
 		latest = max(latest, v)

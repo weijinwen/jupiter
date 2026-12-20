@@ -177,6 +177,10 @@ type taskStore struct {
 // newTaskStore 按数据源名创建存储，并自动建表。
 // name 为 [jupiter.database.<name>] 的配置名。
 func newTaskStore(name, tablePrefix string) (*taskStore, error) {
+	return openTaskStore(name, tablePrefix, "auto")
+}
+
+func openTaskStore(name, tablePrefix, mode string) (*taskStore, error) {
 	key := constant.ConfigKey("database." + name)
 	val, ok := singleton.Load(constant.ModuleStoreGorm, key)
 	if !ok || val == nil {
@@ -197,7 +201,17 @@ func newTaskStore(name, tablePrefix string) (*taskStore, error) {
 		stateTable: prefix + "worker_task_states",
 		leaseTable: prefix + "worker_task_leases",
 	}
-	if err := store.migrate(); err != nil {
+	var err error
+	switch mode {
+	case "", "auto":
+		err = store.migrate()
+	case "validate":
+		err = store.validateSchema()
+	case "manual":
+	default:
+		return nil, fmt.Errorf("invalid schemaMode: %q", mode)
+	}
+	if err != nil {
 		return nil, err
 	}
 	return store, nil

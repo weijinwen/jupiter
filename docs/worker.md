@@ -455,6 +455,7 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
     enable = true
     store = "wechat"        # 复用 [jupiter.database.wechat] 连接，留空则不落库
     tablePrefix = "m_"      # 可选，表名前缀，默认 m_
+    schemaMode = "auto"     # auto / validate / manual
     instanceId = "worker-1" # 可选，服务器唯一标识；留空按 APP_INSTANCE -> POD_NAME -> <hostname>:<pid> 生成
     hostName = "node-01"    # 可选，机器名；留空按 os.Hostname() -> POD_NAME -> APP_HOST -> unknown 获取
     storeFailurePolicy = "stop"
@@ -483,7 +484,17 @@ worker.RegisterFunc("todayStatistics", func(ctx context.Context) error {
 
 ### 数据表
 
-启动时自动创建三张表（`CREATE TABLE IF NOT EXISTS`，支持 MySQL/PostgreSQL/SQLite）：
+配置 `store` 后，`schemaMode` 控制启动及首次管理操作时如何准备表结构。支持 MySQL、PostgreSQL 和 SQLite。
+
+| 模式 | 行为 |
+| --- | --- |
+| `auto`（默认，含空值） | 自动创建三张表，为旧表补充字段、创建索引。需要 DDL 权限。 |
+| `validate` | 只读检查三张表的必需列、日志表 `id` 唯一键、状态表和租约表的 `task` 唯一键。不会修改结构，不检查完整类型、默认值或性能索引。 |
+| `manual` | 跳过建表及结构检查，由外部迁移流程准备表。表不完整时可能在首次同步或后续执行时失败。 |
+
+使用独立部署命令时，可在初始化对应 GORM 单例后调用 `worker.MigrateTaskStore("wechat", "m_")` 并检查返回错误。该调用显式执行与 `auto` 相同的建表和升级操作，不登记 Goose 版本。也可以通过[版本化 SQL 迁移](./stores.md#版本化迁移)管理结构。应用进程使用相同前缀和 `schemaMode = "validate"`，配合 `storeFailurePolicy = "stop"` 在结构缺失时停止调度。
+
+三种模式都会正常同步任务状态、写入执行日志和更新租约，因此运行账号仍需相应的数据读写权限。未知模式会报错，存储初始化和同步失败沿用上方的故障策略。以下自动补列行为只适用于 `auto`。
 
 - `<prefix>worker_task_logs`：执行日志，字段 `id, run_id, instance_id, hostname, task, status, trigger_type, start_at, end_at, duration_ms, heartbeat_at, retry_count, error, output, output_truncated, create_at`。`instance_id` / `hostname` 标识执行实例与机器名。`output` 为任务通过 `worker.Output(ctx)` 写入的内容（每次写入默认补换行），MySQL 为 `longtext`，PostgreSQL/SQLite 为 `TEXT`；旧版本已建的表在启动时自动 `ALTER TABLE` 补列。
 - `<prefix>worker_task_states` 保存常驻任务设置，字段为 `id, task, spec, enabled, concurrent, distributed, timeout_ns, display_name, description, task_group, update_at`，其中 `task` 唯一。新任务采用代码与 TOML 合并后的默认值，暂停的常驻任务也会同步。旧表自动补列。`timeout_ns` 保存动态超时的纳秒值，NULL 沿用本地配置，0 表示显式取消超时。管理接口拒绝负值，直接写入数据库的负值会被忽略，调度器沿用本地默认超时。`distributed` 为 NULL 时沿用本地配置，修改后会同步到所有实例；开启时要求已配置 `store` 且 `storeFailurePolicy` 不能为 `memory`。`display_name`、`description`、`task_group` 为 NULL 时沿用代码/TOML 默认值。

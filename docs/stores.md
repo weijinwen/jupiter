@@ -160,9 +160,9 @@ DROP TABLE `users`;
 ./app --config=config.toml --cmd=send-email
 ```
 
-#### 文件生成、校验与预览
+#### 迁移命令
 
-五个内置迁移命令均通过 `worker.RegisterCLI` 注册。governor、`RunOnce` 和定时配置无法执行它们。除 `create` 要求指定一个目标库外，命令省略库名时会处理所有注册数据源。建议在发布脚本显式指定库名，并检查退出码。
+11 个内置迁移命令均通过 `worker.RegisterCLI` 注册。governor、`RunOnce` 和定时配置无法执行它们。下表中 `<库名>` 要求显式指定一个数据源，`[库名...]` 可选多个，省略即处理全部已注册数据源。发布脚本应显式指定库名并检查退出码。
 
 | 命令 | 行为 |
 | --- | --- |
@@ -171,8 +171,39 @@ DROP TABLE `users`;
 | `migration:plan [库名...]` | 读取数据库版本历史和校验和，按版本展示 `pending`、`applied`、`unverified`。不建表、不加迁移锁、不执行文件内容。 |
 | `migration:status [库名...]` | 查询每个文件的执行状态与执行时间，继续兼容原有输出。 |
 | `migration:run [库名...]` | 先预检全部选中数据源，再逐库执行，记录新版本校验和。 |
+| `migration:up-to <版本> <库名>` | 升级到指定的文件版本，包含该版本。目标不能低于当前最高版本。 |
+| `migration:rollback <库名>` | 撤销最后实际应用的一个版本，乱序补跑时它可能小于最高版本。没有可撤销版本时报错。 |
+| `migration:down-to <版本> <库名>` | 保留已应用的目标版本，撤销更高版本。传 0 表示全部撤销，仅适用于无基线的库。 |
+| `migration:baseline <版本> <库名>` | 为已有业务库登记截至该版本的全部文件及校验和，不执行文件中的 SQL。 |
+| `migration:version [库名...]` | 只读查询最高已应用版本，未初始化显示 0。 |
+| `migration:history [batch=<批次号>] [库名...]` | 只读查询各库的审计记录，按写入顺序倒序显示。可按批次号筛选。 |
 
 `create` 和 `validate` 自身不打开数据库连接。应用自行注册的初始化逻辑仍会执行。显式注册的 `fs.FS`（包括内嵌文件）可以校验、预览及执行，创建文件需在其源码目录进行。校验检查文件结构，具体 SQL 方言和执行权限仍需在目标环境验证。
+
+#### 版本升降与已有数据库接入
+
+假设目录中有 `1_init.sql`、`2_index.sql`、`3_orders.sql`，可在测试库按以下顺序验证。
+
+```bash
+./app --config=config.toml migration:up-to 2 mysql
+./app --config=config.toml migration:version mysql
+./app --config=config.toml migration:rollback mysql  # 撤销 2，保留 1
+./app --config=config.toml migration:run mysql       # 重新应用 2，再应用 3
+./app --config=config.toml migration:down-to 1 mysql # 撤销 3 和 2
+./app --config=config.toml migration:history mysql
+```
+
+降级会执行文件的 `-- +goose Down`，可能删除业务数据。执行前应备份并检查相关 SQL。框架提前检查整段降级范围，缺少 Down 或仅有注释时拒绝执行。若乱序历史使 Goose 无法按倒序到达目标，先核对历史并逐次使用 `rollback`。基线建立后实际补跑的低版本可以用 `rollback` 单独撤销，基线中登记的版本仍受保护。成功降级会移除对应版本及校验和，保留审计记录。每个文件独立提交，中途失败时已完成的步骤仍生效。
+
+对于**已经具备前两个版本结构和数据**、尚未登记非零版本的库，核对实际结构后可单独执行 `./app --config=config.toml migration:baseline 2 mysql`。框架不会比对业务表与 SQL 的语义，也不会建业务表。它在一个事务中登记 1、2 的版本、当前文件校验和及基线审计。此后 `run` 只应用剩余版本。不能覆盖已有非零版本、回滚基线或降至基线以下。请保留基线文件和审计表。空白业务库请直接使用 `run`。
+
+#### 批次与审计
+
+写入命令自动维护 `<迁移历史表>_audit`（默认 `goose_db_version_audit`），每次调用分配一个 `batch_id`，同一次 `run` 选中的多个库共用此编号。可将日志或 `history` 中的编号代入 `./app --config=config.toml migration:history batch=实际批次号 mysql postgres`，查看同次发布的各库结果。
+
+- 每条记录包含版本、文件、SHA-256、方向（`up` / `down` / `baseline`）、结果、耗时、错误、主机、`pkg.AppVersion()` 以及 Unix 毫秒时间。成功耗时从准备执行或上次写完审计计至本次登记版本，包含框架开销。
+- 成功记录与版本和校验和共同写入。单个文件执行失败后，在独立的 5 秒时限内尝试记录失败，错误信息最多 4096 个字符。数据库不可写时返回审计错误和原错误。错误可能含业务信息，应限制审计表的读取权限。
+- 预检失败、无需执行的版本和引入审计前的旧记录不会生成执行审计。历史查询无需读取迁移文件，不会自动建表。旧版本的应用状态仍可通过 `status` 查看。
 
 #### 已执行文件的校验和
 
@@ -180,14 +211,17 @@ DROP TABLE `users`;
 
 - 旧版已执行记录没有原始校验和，预览显示 `unverified`，不会用当前文件补写历史校验和。
 - 预览和执行发现已执行文件缺失、校验和不符、孤立校验记录或默认禁止的低版本补跑时会返回错误。开启 `migrationAllowOutOfOrder` 后，预览将低版本补跑标为 `pending out-of-order`。
-- 所有目标通过预检后才开始写入，执行前还会核对文件清单。迁移目录应避免混入带版本号的 Go 迁移文件。已有版本表为空时预检会报错。
-- 预检不提供跨库事务。`NO TRANSACTION` 文件执行后，框架单独用一个事务写入版本号和校验和。若记录失败，已执行的 SQL 仍可能生效。重试前请核查业务数据，MySQL 隐式提交的 DDL 也需留意。
+- 所有目标通过预检后才开始写入，执行前还会核对文件清单。迁移目录应避免混入带版本号的 Go 迁移文件。已有版本表必须以版本 0 开始，空表和重复版本会导致预检失败。版本、校验和及审计的单行写入必须恰好影响一行，触发器静默跳过写入也会报错。
+- 预检不提供跨库事务。`NO TRANSACTION` 文件执行后，框架单独用一个事务更新版本号、校验和及成功审计。若记录失败，已执行的 SQL 仍可能生效。重试前请核查业务数据，MySQL 隐式提交的 DDL 也需留意。
 
 #### 相关 API
 
 - `gorm.CreateSQLMigration(name, description string) (string, error)` 返回创建的文件路径。Go 接口先传库名，命令行先传描述。
 - `gorm.ValidateSQLMigrations(ctx, names ...string) error` 离线校验迁移文件。
 - `gorm.WriteSQLMigrationPlan(ctx, w, names ...string) error` 将预览写入 `io.Writer`。
+- `gorm.UpToSQLMigration(ctx, name, version)`、`gorm.DownToSQLMigration(ctx, name, version)` 和 `gorm.BaselineSQLMigrations(ctx, name, version)` 接收单个库名和 `int64` 版本号，返回 `error`。命令行参数顺序为版本号在前、库名在后。
+- `gorm.RollbackSQLMigration(ctx, name) error` 撤销最近应用的一次迁移。
+- `gorm.WriteSQLMigrationVersion(ctx, w, names...)`、`gorm.WriteSQLMigrationHistory(ctx, w, names...)` 和 `gorm.WriteSQLMigrationBatch(ctx, w, batchID, names...)` 将结果写到 `io.Writer`，返回汇总错误。
 - `gorm.AddSQLMigrations(name string, fsys fs.FS, opts ...gorm.SQLMigrationOption) error`：按数据库配置名注册 SQL 迁移文件系统（`os.DirFS`、`embed.FS` + `fs.Sub` 均可）。数据库名或文件系统为空、选项非法、重复注册同名数据库时返回 error。可选参数优先级高于配置项，可用：
   - `gorm.WithSQLMigrationTableName(name)`：自定义迁移历史表名
   - `gorm.WithSQLMigrationLock(bool)`：是否启用迁移锁

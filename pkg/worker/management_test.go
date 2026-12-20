@@ -279,7 +279,8 @@ func TestTimeoutAndResetAcrossSchedulers(t *testing.T) {
 func TestHeartbeatAndLateCompletion(t *testing.T) {
 	ctx := t.Context()
 	s := NewScheduler(&SchedulerConfig{Store: registerTestDB(t)})
-	store := s.initStore()
+	store, err := s.initStore()
+	require.NoError(t, err)
 	require.NotNil(t, store)
 	r := &activeRun{RunInfo: RunInfo{RunID: "one", Task: "report", StartAt: time.Now().Add(-2 * time.Minute)}, ctx: ctx}
 	require.NoError(t, s.beginLog(store, r))
@@ -338,9 +339,12 @@ func TestStatsAndRecoverInterrupted(t *testing.T) {
 	cfg := &SchedulerConfig{Enable: true, Store: registerTestDB(t)}
 	// 显式触发两次并发巡检，避免启动时的后台巡检抢先处理测试数据。
 	a, b := NewScheduler(cfg), NewScheduler(cfg)
-	store := a.initStore()
+	store, initErr := a.initStore()
+	require.NoError(t, initErr)
 	require.NotNil(t, store)
-	require.NotNil(t, b.initStore())
+	other, initErr := b.initStore()
+	require.NoError(t, initErr)
+	require.NotNil(t, other)
 	var notified atomic.Int32
 	onFailure := func(ctx context.Context, log TaskLog) {
 		assert.Equal(t, TaskStatusInterrupted, log.Status)
@@ -440,7 +444,9 @@ func TestDynamicDistributedUpdateAndReset(t *testing.T) {
 		StoreFailurePolicy: "memory",
 		Tasks:              map[string]TaskConfig{"report": {Spec: spec, Distributed: false}},
 	}
-	require.Error(t, NewScheduler(memCfg).Start())
+	mem := NewScheduler(memCfg)
+	require.ErrorContains(t, mem.Start(), "distributed tasks")
+	require.ErrorContains(t, mem.Start(), "distributed tasks")
 	store := a.getStore()
 	require.NoError(t, store.saveTask(t.Context(), "other_node_task", TaskConfig{Spec: farSpec}, nil))
 	fresh := startScheduler(t, cfg)

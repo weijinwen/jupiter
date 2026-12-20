@@ -10,14 +10,14 @@
 - [核心模块](./core.md)
 - [服务器组件](./servers.md)
 - [客户端组件](./clients.md)
-- [存储组件](./stores.md)
+- [存储组件、SQL 版本迁移与批次审计](./stores.md)
 - [缓存组件](./caches.md)
 - [命令行参数](./flag.md)
 - [工具函数](./utils.md)
 - [日志组件](./xlog.md)
 - [MeiliSearch 存储](./meilisearch.md)
 - [Elasticsearch 存储](./elasticsearch.md)
-- [Worker 命令执行、定时调度与运行统计](./worker.md)
+- [Worker 命令执行、定时调度、运行统计与建表模式](./worker.md)
 
 ## 许可证
 

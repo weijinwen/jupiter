@@ -11,6 +11,9 @@ import (
 )
 
 func (s *Scheduler) prepareStore(tasks map[string]TaskConfig, commands map[string]struct{}) error {
+	if err := s.config.validateSchemaMode(); err != nil {
+		return err
+	}
 	policy := s.config.StoreFailurePolicy
 	switch policy {
 	case "", "stop", "memory", "retry":
@@ -33,10 +36,9 @@ func (s *Scheduler) prepareStore(tasks map[string]TaskConfig, commands map[strin
 			time.Sleep(time.Second)
 			s.storeTried = false
 		}
-		store := s.initStore()
-		if store == nil {
-			err = fmt.Errorf("%w: configured datasource %q is unavailable", errTaskStore, s.config.Store)
-		} else {
+		var store *taskStore
+		store, err = s.initStore()
+		if err == nil {
 			merged := maps.Clone(tasks)
 			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			err = store.syncTasks(ctx, merged, commands)
@@ -47,6 +49,7 @@ func (s *Scheduler) prepareStore(tasks map[string]TaskConfig, commands map[strin
 						s.mu.Lock()
 						s.store = nil
 						s.mu.Unlock()
+						s.storeTried = false
 						return errors.New("distributed tasks require store and cannot fall back to memory")
 					}
 				}
@@ -62,6 +65,7 @@ func (s *Scheduler) prepareStore(tasks map[string]TaskConfig, commands map[strin
 		}
 	}
 	if policy == "memory" {
+		s.storeTried = true
 		s.logger.Warn("worker store unavailable, using memory settings", zap.Error(err))
 		return nil
 	}
