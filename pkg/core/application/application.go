@@ -19,7 +19,6 @@ import (
 	"errors"
 	"fmt"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	//go-lint
@@ -44,7 +43,7 @@ import (
 // defaultGracefulStopTimeout 信号或 server 异常触发优雅停机时的默认超时
 const defaultGracefulStopTimeout = 3 * time.Second
 
-// ErrStopped 应用已停止（或正在停止）后再次调用 Run 时返回
+// ErrStopped 应用正在停止或已经停止，无法注册或启动服务器。
 var ErrStopped = errors.New("jupiter: application already stopped")
 
 // Application is the framework's instance, it contains the servers, workers, client and configuration settings.
@@ -65,8 +64,8 @@ type Application struct {
 	GracefulStopTimeout time.Duration
 	// initErr 初始化（参数解析）错误，由 Startup 返回
 	initErr error
-	// stopping 停机流程已开始
-	stopping atomic.Bool
+	// stopping 记录停机流程是否已经开始，由 smu 保护。
+	stopping bool
 	// stopped 在完整停机流程（含 AfterStop hook）结束后关闭
 	stopped chan struct{}
 	// stopErr 停机过程中 server 返回的错误汇总，仅在 stopped 关闭后读取
@@ -154,11 +153,14 @@ func (app *Application) Startup(fns ...func() error) error {
 // 	app.RegisterHooks(StageAfterStop, fns...)
 // }
 
-// Serve start server
+// Serve registers servers for Run. It returns ErrStopped once shutdown begins.
 func (app *Application) Serve(s ...server.Server) error {
 	app.ensureFields()
 	app.smu.Lock()
 	defer app.smu.Unlock()
+	if app.stopping {
+		return ErrStopped
+	}
 	app.servers = append(app.servers, s...)
 	return nil
 }
@@ -171,13 +173,9 @@ func (app *Application) Serve(s ...server.Server) error {
 
 // Run run application
 func (app *Application) Run(servers ...server.Server) error {
-	app.ensureFields()
-	if app.stopping.Load() {
-		return ErrStopped
+	if err := app.Serve(servers...); err != nil {
+		return err
 	}
-	app.smu.Lock()
-	app.servers = append(app.servers, servers...)
-	app.smu.Unlock()
 
 	hooks.Do(hooks.Stage_BeforeRun)
 	defer app.clean()
@@ -187,8 +185,11 @@ func (app *Application) Run(servers ...server.Server) error {
 
 	app.waitSignals() //start signal listen task in goroutine
 
-	// start servers and govern server
-	app.startServers()
+	// 停机可能在 BeforeRun 执行期间开始，此时等待停机结果。
+	if err := app.startServers(); err != nil {
+		<-app.stopped
+		return app.stopErr
+	}
 
 	//blocking and wait quit
 	err := <-app.cycle.Wait()
@@ -240,7 +241,11 @@ func (app *Application) GracefulStop(ctx context.Context) error {
 // shutdown 执行完整停机流程：BeforeStop → 并行停止 worker 与 server → 等待 Serve 退出 → AfterStop。
 // 停止错误只汇总到 stopErr，不写入 cycle，避免 Run 在 AfterStop 完成前提前返回。
 func (app *Application) shutdown(event string, stop func(server.Server) error) {
-	app.stopping.Store(true)
+	app.smu.Lock()
+	app.stopping = true
+	servers := app.servers
+	app.smu.Unlock()
+
 	defer close(app.stopped)
 	app.runHooks(hooks.Stage_BeforeStop)
 
@@ -256,7 +261,7 @@ func (app *Application) shutdown(event string, stop func(server.Server) error) {
 			scheduler.Stop()
 		}()
 	}
-	for _, s := range app.snapshotServers() {
+	for _, s := range servers {
 		wg.Add(1)
 		go func(s server.Server) {
 			defer wg.Done()
@@ -285,13 +290,6 @@ func (app *Application) gracefulStopTimeout() time.Duration {
 	return defaultGracefulStopTimeout
 }
 
-// snapshotServers 加读锁拷贝 server 列表，避免与并发 Serve 产生 data race
-func (app *Application) snapshotServers() []server.Server {
-	app.smu.RLock()
-	defer app.smu.RUnlock()
-	return append([]server.Server(nil), app.servers...)
-}
-
 // waitSignals wait signal
 func (app *Application) waitSignals() {
 	app.logger.Info("init listen signal", xlog.FieldMod(ecode.ModApp), xlog.FieldEvent("init"))
@@ -310,7 +308,13 @@ func (app *Application) waitSignals() {
 // 任一 server 出错会立即上报给 Run（不再像 errgroup 那样等待所有 server 退出），
 // 停机时 cycle.Done() 仍会等待所有 Serve 返回。
 func (app *Application) startServers() error {
-	for _, s := range app.snapshotServers() {
+	// 持锁提交全部 Serve，确保停机等待 cycle.Done 前不再增加任务。
+	app.smu.RLock()
+	defer app.smu.RUnlock()
+	if app.stopping {
+		return ErrStopped
+	}
+	for _, s := range app.servers {
 		app.cycle.Run(func() (err error) {
 			info := s.Info()
 			app.logger.Info("start server", xlog.FieldMod(ecode.ModApp), xlog.FieldEvent("init"), xlog.FieldName(info.Name), xlog.FieldAddr(info.Address), xlog.Any("scheme", info.Scheme))

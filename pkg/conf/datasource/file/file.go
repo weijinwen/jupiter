@@ -21,7 +21,6 @@ import (
 	"sync"
 
 	"github.com/fsnotify/fsnotify"
-	"github.com/weijinwen/jupiter/pkg/util/xfile"
 	"github.com/weijinwen/jupiter/pkg/util/xgo"
 	"github.com/weijinwen/jupiter/pkg/xlog"
 )
@@ -46,7 +45,7 @@ func NewDataSource(path string, watch bool) *fileDataSource {
 		xlog.Jupiter().Panic("new datasource", xlog.Any("err", err))
 	}
 
-	dir := xfile.CheckAndGetParentDir(absolutePath)
+	dir := filepath.Dir(absolutePath)
 	ds := &fileDataSource{path: absolutePath, dir: dir, enableWatch: watch}
 	if watch {
 		ds.changed = make(chan struct{}, 1)

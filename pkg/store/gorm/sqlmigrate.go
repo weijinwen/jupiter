@@ -627,6 +627,9 @@ func readSQLMigrationStatus(ctx context.Context, target *sqlMigrationTarget) ([]
 			record, err := store.GetMigration(ctx, conn, source.Version)
 			switch {
 			case err == nil:
+				if !record.IsApplied {
+					return nil, fmt.Errorf("migration history version %d is not marked applied", source.Version)
+				}
 				status.Applied = true
 				status.AppliedAt = record.Timestamp
 			case errors.Is(err, database.ErrVersionNotFound):
@@ -684,16 +687,16 @@ func WriteSQLMigrationStatus(ctx context.Context, w io.Writer, names ...string) 
 
 	for _, result := range results {
 		header := fmt.Sprintf("database %s (dialect=%s, dir=%s)", result.Name, result.Dialect, result.Dir)
+		if result.Dirty != "" {
+			if _, err := fmt.Fprintf(w, "[%s] %s\n", result.Name, result.Dirty); err != nil {
+				return err
+			}
+		}
 		if result.Error != "" {
 			if _, err := fmt.Fprintf(w, "%s: error: %s\n", header, result.Error); err != nil {
 				return err
 			}
 			continue
-		}
-		if result.Dirty != "" {
-			if _, err := fmt.Fprintf(w, "[%s] %s\n", result.Name, result.Dirty); err != nil {
-				return err
-			}
 		}
 		applied := 0
 		for _, item := range result.Migrations {

@@ -12,45 +12,35 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+//go:build !windows
+
 package signals
 
 import (
 	"os"
 	"syscall"
 	"testing"
+	"time"
 
 	. "github.com/smartystreets/goconvey/convey"
 )
 
-func kill(sig os.Signal) {
-	pro, _ := os.FindProcess(os.Getpid())
-	err := pro.Signal(sig)
-	if err != nil {
-		return
-	}
-}
 func TestShutdownSIGQUIT(t *testing.T) {
-	quit := make(chan struct{})
+	quit := make(chan bool, 1)
 	Convey("test shutdown signal by SIGQUIT", t, func(c C) {
-		fn := func(grace bool) {
-			c.So(grace, ShouldEqual, false)
-			close(quit)
+		Shutdown(func(grace bool) { quit <- grace })
+		process, err := os.FindProcess(os.Getpid())
+		if err != nil {
+			t.Fatal(err)
 		}
-		Shutdown(fn)
-		kill(syscall.SIGQUIT)
-		<-quit
+		if err := process.Signal(syscall.SIGQUIT); err != nil {
+			t.Fatal(err)
+		}
+		select {
+		case grace := <-quit:
+			c.So(grace, ShouldEqual, false)
+		case <-time.After(5 * time.Second):
+			t.Fatal("shutdown callback did not receive SIGQUIT")
+		}
 	})
 }
-
-// func TestShutdownSIGINT(t *testing.T) {
-// 	quit := make(chan struct{})
-// 	Convey("test shutdown signal by SIGINT", t, func(c C) {
-// 		fn := func(grace bool) {
-// 			c.So(grace, ShouldEqual, true)
-// 			close(quit)
-// 		}
-// 		Shutdown(fn)
-// 		kill(syscall.SIGINT)
-// 		<-quit
-// 	})
-// }

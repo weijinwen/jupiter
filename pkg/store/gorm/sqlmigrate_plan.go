@@ -172,6 +172,10 @@ func (s *checksumStore) check(ctx context.Context, db database.DBTxConn, history
 		return nil, errors.New("migration history must start with zero version")
 	}
 	for i, row := range history {
+		// Goose 会把列表中的所有版本视为已应用，因此拒绝未应用的历史记录。
+		if !row.IsApplied {
+			return nil, fmt.Errorf("migration history version %d is not marked applied", row.Version)
+		}
 		if row.Version == 0 {
 			if i != len(history)-1 {
 				return nil, errors.New("duplicate zero version in migration history")

@@ -20,8 +20,10 @@ import (
 	"time"
 
 	hzapp "github.com/cloudwego/hertz/pkg/app"
+	"github.com/cloudwego/hertz/pkg/app/server/registry"
 	"github.com/cloudwego/hertz/pkg/protocol/consts"
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func Test_Server(t *testing.T) {
@@ -88,4 +90,28 @@ func Test_Server_StopBeforeServe(t *testing.T) {
 	assert.NoError(t, s.Stop())
 	assert.NoError(t, s.GracefulStop(context.Background()))
 	assert.NoError(t, s.Serve())
+}
+
+type failingDeregisterRegistry struct{}
+
+func (failingDeregisterRegistry) Register(*registry.Info) error   { return nil }
+func (failingDeregisterRegistry) Deregister(*registry.Info) error { return assert.AnError }
+
+func TestGracefulStopClosesListenerWhenDeregisterFails(t *testing.T) {
+	c := DefaultConfig().WithHost("127.0.0.1").WithPort(0)
+	s := c.MustBuild()
+	t.Cleanup(func() { _ = s.listener.Close() })
+	s.Hertz.GetOptions().Registry = failingDeregisterRegistry{}
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- s.Serve() }()
+	require.Eventually(t, s.IsRunning, 3*time.Second, 5*time.Millisecond)
+
+	require.ErrorIs(t, s.GracefulStop(t.Context()), assert.AnError)
+	select {
+	case err := <-errCh:
+		require.NoError(t, err)
+	case <-time.After(3 * time.Second):
+		t.Fatal("Serve did not return after GracefulStop failed")
+	}
 }

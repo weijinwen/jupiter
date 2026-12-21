@@ -3,6 +3,7 @@ package governor
 import (
 	"context"
 	"crypto/subtle"
+	"errors"
 	"net"
 	"net/http"
 	"path"
@@ -81,7 +82,7 @@ func (s *Server) Stop() error {
 	if s.listener == nil {
 		return nil
 	}
-	return s.Server.Close()
+	return s.closeListener(s.Server.Close())
 }
 
 // GracefulStop ..
@@ -89,7 +90,15 @@ func (s *Server) GracefulStop(ctx context.Context) error {
 	if s.listener == nil {
 		return nil
 	}
-	return s.Server.Shutdown(ctx)
+	return s.closeListener(s.Server.Shutdown(ctx))
+}
+
+func (s *Server) closeListener(err error) error {
+	// Serve may not have registered the listener with http.Server yet.
+	if closeErr := s.listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+		return errors.Join(err, closeErr)
+	}
+	return err
 }
 
 // Healthz

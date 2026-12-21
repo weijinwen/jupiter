@@ -15,11 +15,19 @@
 package xfile
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 )
 
 func TestExists(t *testing.T) {
+	dir := t.TempDir()
+	existing := filepath.Join(dir, "existing.txt")
+	if err := os.WriteFile(existing, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	type args struct {
 		fpath string
 	}
@@ -28,18 +36,17 @@ func TestExists(t *testing.T) {
 		args args
 		want bool
 	}{
-		// TODO: Add test cases.
 		{
-			name: "no exists",
+			name: "missing",
 			args: args{
-				fpath: "/tmp/xfile/debug.json",
+				fpath: filepath.Join(dir, "missing.txt"),
 			},
 			want: false,
 		},
 		{
 			name: "exists",
 			args: args{
-				fpath: "/etc/hosts",
+				fpath: existing,
 			},
 			want: true,
 		},
@@ -54,6 +61,16 @@ func TestExists(t *testing.T) {
 }
 
 func TestIsFileChanged(t *testing.T) {
+	dir := t.TempDir()
+	source := filepath.Join(dir, "source.txt")
+	changed := filepath.Join(dir, "changed.txt")
+	if err := os.WriteFile(source, []byte("source"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(changed, []byte("changed"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	type args struct {
 		src  string
 		dest string
@@ -64,12 +81,11 @@ func TestIsFileChanged(t *testing.T) {
 		want    bool
 		wantErr bool
 	}{
-		// TODO: Add test cases.
 		{
 			name: "no change",
 			args: args{
-				src:  "/etc/hosts",
-				dest: "/etc/hosts",
+				src:  source,
+				dest: source,
 			},
 			want:    false,
 			wantErr: false,
@@ -77,8 +93,8 @@ func TestIsFileChanged(t *testing.T) {
 		{
 			name: "change",
 			args: args{
-				src:  "/etc/hosts",
-				dest: "/etc/profile",
+				src:  source,
+				dest: changed,
 			},
 			want:    true,
 			wantErr: false,
@@ -99,6 +115,12 @@ func TestIsFileChanged(t *testing.T) {
 }
 
 func TestIsDirectory(t *testing.T) {
+	dir := t.TempDir()
+	file := filepath.Join(dir, "file.txt")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
 	type args struct {
 		path string
 	}
@@ -108,27 +130,26 @@ func TestIsDirectory(t *testing.T) {
 		want    bool
 		wantErr bool
 	}{
-		// TODO: Add test cases.
 		{
-			name: "yes",
+			name: "directory",
 			args: args{
-				path: "/etc",
+				path: dir,
 			},
 			want:    true,
 			wantErr: false,
 		},
 		{
-			name: "no",
+			name: "file",
 			args: args{
-				path: "/etc/hosts",
+				path: file,
 			},
 			want:    false,
 			wantErr: false,
 		},
 		{
-			name: "no",
+			name: "missing",
 			args: args{
-				path: "/tmp/xfile", // not exists
+				path: filepath.Join(dir, "missing"),
 			},
 			want:    false,
 			wantErr: true,

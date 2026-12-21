@@ -171,16 +171,14 @@ func TestValidateDirectivesSecurityAndComments(t *testing.T) {
 	})
 	require.ErrorContains(t, err, "ENVSUB ON")
 
-	// ENVSUB OFF、行尾紧贴注释、行末块注释、Up 前块注释均应通过。
+	// 使用 Goose 支持的行尾注释和语句块。
 	for _, tc := range []struct {
 		name string
 		sql  string
 	}{
 		{"envsub off", "-- +goose ENVSUB OFF\n-- +goose Up\nSELECT 1;\n"},
-		{"tight line comment", "-- +goose Up\nSELECT 1;-- ok\n"},
-		{"trailing block comment", "-- +goose Up\nSELECT 1; /* ok */\n"},
-		{"header block comment", "/* header\n * comment\n */\n-- +goose Up\nSELECT 1;\n"},
-		{"mysql hash comment", "# file header\n-- +goose Up\nSELECT 1; # done\n"},
+		{"line comment", "-- file header\n-- +goose Up\nSELECT 1; -- done\n"},
+		{"block comment enclosed by directives", "-- +goose Up\n-- +goose StatementBegin\nSELECT 1; /* done */\n-- +goose StatementEnd\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			require.NoError(t, validateDirectives([]byte(tc.sql)))

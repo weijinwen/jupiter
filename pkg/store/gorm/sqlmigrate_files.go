@@ -71,6 +71,28 @@ func stripLineComments(line string, inBlock *bool, quote *byte) string {
 	return b.String()
 }
 
+// Goose 按空白分词，只在以 -- 开头的词之前查找结束分号。
+func endsGooseStatement(line string) bool {
+	var last string
+	for word := range strings.FieldsSeq(line) {
+		if strings.HasPrefix(word, "--") {
+			break
+		}
+		last = word
+	}
+	return strings.HasSuffix(last, ";")
+}
+
+// Goose 逐行识别注解，允许 -- 和 +goose 之间没有空格。
+func gooseDirective(trimmed string) (string, bool) {
+	if !strings.HasPrefix(trimmed, "--") || !strings.Contains(trimmed, "+goose") {
+		return "", false
+	}
+	tag := strings.ReplaceAll(trimmed, "--", "")
+	tag = strings.Replace(tag, "+goose", "", 1)
+	return strings.TrimSpace(tag), true
+}
+
 // 预检 Goose 文件结构。SQL 语义由目标数据库判定。
 func validateDirectives(data []byte) error {
 	up, down, block, hasSQL := false, false, false, false
@@ -79,11 +101,10 @@ func validateDirectives(data []byte) error {
 	var quote byte
 	for line := range strings.Lines(string(data)) {
 		trimmed := strings.TrimSpace(line)
-		if !inBlockComment && quote == 0 && strings.HasPrefix(trimmed, "-- +goose") {
+		if tag, ok := gooseDirective(trimmed); ok {
 			if strings.HasPrefix(line, " ") || strings.HasPrefix(line, "\t") {
 				return errors.New("goose directive must start in column one")
 			}
-			tag := strings.TrimSpace(strings.TrimPrefix(trimmed, "-- +goose"))
 			switch strings.ToLower(tag) {
 			case "up":
 				if up {
@@ -123,17 +144,19 @@ func validateDirectives(data []byte) error {
 			}
 			continue
 		}
-		cleaned := strings.TrimSpace(stripLineComments(line, &inBlockComment, &quote))
-		if cleaned == "" {
+		if !up {
+			if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+				return errors.New("SQL before -- +goose Up")
+			}
 			continue
 		}
-		if !up {
-			return errors.New("SQL before -- +goose Up")
-		}
-		if !down {
+		cleaned := strings.TrimSpace(stripLineComments(line, &inBlockComment, &quote))
+		if !down && cleaned != "" {
 			hasSQL = true
 		}
-		pending = !strings.HasSuffix(cleaned, ";")
+		if trimmed != "" && !strings.HasPrefix(trimmed, "--") {
+			pending = !endsGooseStatement(line)
+		}
 	}
 	if !up || !hasSQL {
 		return errors.New("missing or empty -- +goose Up")

@@ -16,6 +16,7 @@ package governor
 
 import (
 	"context"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -60,6 +61,30 @@ func TestGovernorDisabled(t *testing.T) {
 	assert.Equal(t, "10.0.0.1:8080", s.Info().Address)
 	assert.NoError(t, s.Stop())
 	assert.NoError(t, s.GracefulStop(context.Background()))
+}
+
+func TestGovernorShutdownBeforeServeReleasesListener(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		stop func(*Server) error
+	}{
+		{name: "stop", stop: (*Server).Stop},
+		{name: "graceful stop", stop: func(s *Server) error { return s.GracefulStop(t.Context()) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			config := DefaultConfig()
+			config.Host = "127.0.0.1"
+			config.Port = 0
+			s := config.Build()
+			t.Cleanup(func() { _ = s.listener.Close() })
+			addr := s.listener.Addr().String()
+
+			require.NoError(t, tc.stop(s))
+			listener, err := net.Listen(config.Network, addr)
+			require.NoError(t, err)
+			t.Cleanup(func() { _ = listener.Close() })
+		})
+	}
 }
 
 func TestGovernorHealthRoute(t *testing.T) {

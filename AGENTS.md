@@ -58,7 +58,7 @@ golangci-lint run -v                 # 或 make golint
 
 ## 重要注意事项（改动前必读）
 
-- **vendor 与 go.sum 被忽略**：`vendor/` 与 `go.sum` 被 `.gitignore` 忽略、未纳入版本控制，当前 worktree 中不存在这两个路径（计划将 go.sum 纳入版本控制）。干净 checkout 后先 `go mod download`；本地有 `vendor/` 时 go 默认以 vendor 模式构建。
+- **Go 依赖**：`go.sum` 已纳入版本控制，`vendor/` 由 `.gitignore` 忽略。干净 checkout 后可先运行 `go mod download`。本地存在 `vendor/` 时，Go 默认使用 vendor 模式构建。
 - **跨平台**：Makefile 使用 `awk` 生成 help，Windows 上优先用 Git Bash 或直接运行对应 `go` 命令。
 - **xgin/xhertz 端口占用即 panic**：两者均在 `newServer`/`MustBuild` 构建期自行 `net.Listen`，端口被占用或监听失败时直接 panic；xhertz 使用自定义 listener + standard transporter（非 netpoll）。部署与集成测试需确保端口可用。
 - **改文档前先用源码验证**：本轮已批量核对文档，但新增/修改文档时仍需以源码和 `go.mod` 为准（Go 版本 1.27.0、配置前缀规则、API 签名等）。新增服务器组件时同步更新 `docs/servers.md`。

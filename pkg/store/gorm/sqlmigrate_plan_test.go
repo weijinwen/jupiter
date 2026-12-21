@@ -35,6 +35,11 @@ func TestSQLMigrationValidateFiles(t *testing.T) {
 		{"1_init.go", "package migrations", "unsupported Go migration"},
 		{"1_bad.sql", "SELECT 1;", "before"},
 		{"2_bad.sql", "-- +goose Up\nSELECT 1", "semicolon"},
+		{"2_bad.sql", "-- +goose Up\nSELECT 1;-- done\n", "semicolon"},
+		{"2_bad.sql", "-- +goose Up\nSELECT 1; /* done */\n", "semicolon"},
+		{"2_bad.sql", "-- +goose Up\nSELECT 1; # done\n", "semicolon"},
+		{"2_bad.sql", "/* file header */\n-- +goose Up\nSELECT 1;\n", "before"},
+		{"2_bad.sql", "# file header\n-- +goose Up\nSELECT 1;\n", "before"},
 		{"2_bad.sql", "-- +goose Up\n-- +goose StatementBegin\nSELECT 1;", "StatementEnd"},
 		{"2_bad.sql", "-- +goose Up\nSELECT 1;\n-- +goose Up", "duplicate Up"},
 	} {
@@ -99,7 +104,7 @@ migrationDir = %q
 	db := StdConfig("check_a").MustSingleton()
 	t.Cleanup(func() { closeTestDB(t, db) })
 	writeSQLMigration(t, first, "1_first.sql", "-- +goose Up\nCREATE TABLE should_not_exist(id INTEGER);")
-	writeSQLMigration(t, second, "1_bad.sql", "-- +goose Up\nSELECT 2")
+	writeSQLMigration(t, second, "1_bad.sql", "-- +goose Up\nSELECT 2; /* comment after semicolon */")
 	require.ErrorContains(t, RunSQLMigrations(t.Context()), "check_b")
 	require.False(t, db.Migrator().HasTable("should_not_exist"))
 	require.False(t, db.Migrator().HasTable("goose_db_version_checksums"))

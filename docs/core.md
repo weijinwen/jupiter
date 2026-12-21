@@ -70,7 +70,7 @@ if err := app.Startup(); err != nil { // 参数解析失败会在此返回
 | `DefaultApp() *Application` | 创建默认应用实例（立即初始化，不执行额外 `fns`） |
 | `Startup(fns ...func() error) error` | 初始化应用并依次执行 `fns`；可重复调用（初始化只执行一次）；参数解析失败时返回该错误且不执行 `fns` |
 | `WithOptions(options ...Option)` | 应用 Option（目前仅 `WithDisable`）；须在 `Startup` 之前调用才对参数解析生效 |
-| `Serve(s ...server.Server) error` | 注册服务器（登记到 `servers` 列表，不启动） |
+| `Serve(s ...server.Server) error` | 注册供 `Run` 启动的服务器。停机开始后返回 `ErrStopped` |
 | `Run(servers ...server.Server) error` | 追加服务器，执行 `Stage_BeforeRun` 钩子，启动全部服务器并阻塞至停机流程（含 `Stage_AfterStop`）完成。任一 server 的 `Serve` 返回错误时，自动以 `GracefulStopTimeout` 触发优雅停机并返回该错误；停机后再次调用返回 `ErrStopped` |
 | `Stop() error` | 立即停止应用（`Stage_BeforeStop` → 并行停止 worker 与各 server 的 `Stop` → 等待 `Serve` 退出 → `Stage_AfterStop`），返回各 server 停止错误的 `errors.Join` 汇总 |
 | `GracefulStop(ctx context.Context) error` | 优雅停止应用（流程同 `Stop`，按传入 ctx 调用各 server 的 `GracefulStop`）；`Stop`/`GracefulStop` 只执行一次，重复调用返回首次结果 |

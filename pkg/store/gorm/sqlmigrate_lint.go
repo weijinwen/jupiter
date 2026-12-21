@@ -34,8 +34,8 @@ func migrationSections(data []byte) (up, down string, nonTx bool) {
 	text := string(data)
 	start, end, pos := 0, len(text), 0
 	for line := range strings.Lines(text) {
-		if strings.HasPrefix(line, "-- +goose") {
-			switch strings.ToLower(strings.TrimSpace(strings.TrimPrefix(line, "-- +goose"))) {
+		if tag, ok := gooseDirective(strings.TrimSpace(line)); ok {
+			switch strings.ToLower(tag) {
 			case "up":
 				start = pos + len(line)
 			case "down":

@@ -17,9 +17,9 @@ package xfile
 import (
 	"bytes"
 	"flag"
-	"io/ioutil"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"testing"
 )
 
@@ -40,12 +40,10 @@ func TestLock(t *testing.T) {
 	if child {
 		filename = *lockFilename
 	} else {
-		f, err := ioutil.TempFile("", "")
-		if err != nil {
+		filename = filepath.Join(t.TempDir(), "test.lock")
+		if err := os.WriteFile(filename, nil, 0o600); err != nil {
 			t.Fatal(err)
 		}
-		filename = f.Name()
-		defer os.Remove(filename)
 	}
 
 	// Avoid truncating an existing, non-empty file.

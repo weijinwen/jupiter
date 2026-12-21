@@ -19,7 +19,6 @@ import (
 	"io/ioutil"
 	"os"
 
-	"github.com/weijinwen/jupiter/pkg/util/xfile"
 	"github.com/weijinwen/jupiter/pkg/xlog"
 	"go.uber.org/zap"
 )
@@ -31,7 +30,7 @@ func GetFileName(cacheKey string, cacheDir string) string {
 
 // WriteConfigToFile ...
 func WriteConfigToFile(cacheKey string, cacheDir string, content string) {
-	if err := xfile.MkdirIfNecessary(cacheDir); err != nil {
+	if err := os.MkdirAll(cacheDir, 0o777); err != nil {
 		xlog.Jupiter().Error("[ERROR]:faild to MkdirIfNecessary config\n", zap.String("content", content), zap.Error(err))
 		return
 	}

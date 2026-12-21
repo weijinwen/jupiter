@@ -50,8 +50,9 @@ func TestFileDataSource_WatchAndClose(t *testing.T) {
 	}
 
 	assert.NoError(t, ds.Close())
-	_, ok := <-ds.IsConfigChanged()
-	assert.False(t, ok)
+	for range ds.IsConfigChanged() {
+		// An additional event may already be buffered when Close returns.
+	}
 	assert.NoError(t, ds.Close())
 }
 
@@ -77,9 +78,17 @@ func TestReadConfigMissingFile(t *testing.T) {
 	ds := NewDataSource(path, false)
 
 	got, err := ds.ReadConfig()
-	require.Error(t, err)
+	require.ErrorIs(t, err, os.ErrNotExist)
 	assert.Nil(t, got)
-	assert.Contains(t, err.Error(), "no such file")
+
+	watch := NewDataSource(path, true)
+	t.Cleanup(func() { assert.NoError(t, watch.Close()) })
+	require.NoError(t, os.WriteFile(path, []byte("a = 1"), 0o644))
+	select {
+	case <-watch.IsConfigChanged():
+	case <-time.After(2 * time.Second):
+		t.Fatal("config change not detected after file creation")
+	}
 }
 
 func TestNewDataSourceResolvesRelativePath(t *testing.T) {
@@ -103,9 +112,6 @@ func TestWatchTriggersChanged(t *testing.T) {
 
 	ds := NewDataSource(path, true)
 	require.NotNil(t, ds.IsConfigChanged())
-	// 等待 watch goroutine 完成 watcher 注册。
-	time.Sleep(200 * time.Millisecond)
-
 	require.NoError(t, os.WriteFile(path, []byte("a = 2"), 0o644))
 
 	select {
@@ -119,8 +125,9 @@ func TestWatchTriggersChanged(t *testing.T) {
 	assert.Equal(t, "a = 2", string(got))
 
 	require.NoError(t, ds.Close())
-	_, ok := <-ds.IsConfigChanged()
-	assert.False(t, ok)
+	for range ds.IsConfigChanged() {
+		// An additional event may already be buffered when Close returns.
+	}
 }
 
 func TestWatchIgnoresOtherFiles(t *testing.T) {
@@ -130,7 +137,6 @@ func TestWatchIgnoresOtherFiles(t *testing.T) {
 
 	ds := NewDataSource(path, true)
 	defer ds.Close()
-	time.Sleep(200 * time.Millisecond)
 
 	require.NoError(t, os.WriteFile(filepath.Join(dir, "other.txt"), []byte("ignore"), 0o644))
 	select {

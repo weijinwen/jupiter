@@ -155,6 +155,24 @@ func TestMigrationRunRejectsInvalidHistory(t *testing.T) {
 	require.True(t, db.Migrator().HasTable("t1"))
 }
 
+func TestMigrationRejectsInactiveHistory(t *testing.T) {
+	name, db, dir := changeDB(t, "")
+	ctx := t.Context()
+	changeFile(t, dir, 1)
+	require.NoError(t, db.Exec("CREATE TABLE versions (id INTEGER PRIMARY KEY, version_id INTEGER, is_applied BOOLEAN, tstamp TIMESTAMP DEFAULT CURRENT_TIMESTAMP)").Error)
+	require.NoError(t, db.Exec("INSERT INTO versions(version_id,is_applied) VALUES (0,1),(1,0)").Error)
+
+	const expected = "migration history version 1 is not marked applied"
+	require.ErrorContains(t, WriteSQLMigrationPlan(ctx, io.Discard, name), expected)
+	statuses, err := SQLMigrationStatusAll(ctx, name)
+	require.ErrorContains(t, err, expected)
+	require.Len(t, statuses, 1)
+	require.Empty(t, statuses[0].Migrations)
+	require.ErrorContains(t, RunSQLMigrations(ctx, name), expected)
+	require.False(t, db.Migrator().HasTable("t1"))
+	require.False(t, db.Migrator().HasTable("versions_checksums"))
+}
+
 func TestMigrationRejectsIgnoredMetadataWrites(t *testing.T) {
 	name, db, dir := changeDB(t, "")
 	ctx := t.Context()

@@ -153,11 +153,13 @@ func (s *Server) GracefulStop(ctx context.Context) error {
 			return
 		}
 		err := s.Hertz.Shutdown(ctx)
-		// Serve 已标记启动但 Hertz 尚未进入 running 状态时 Shutdown 会返回该错误
-		if err != nil && err.Error() == "engine is not running" {
-			err = s.listener.Close()
-			if errors.Is(err, net.ErrClosed) {
+		if err != nil {
+			// Hertz 可能在关闭 listener 前返回，例如注销服务注册失败时。
+			if err.Error() == "engine is not running" {
 				err = nil
+			}
+			if closeErr := s.listener.Close(); closeErr != nil && !errors.Is(closeErr, net.ErrClosed) {
+				err = errors.Join(err, closeErr)
 			}
 		}
 		s.stopErr = err

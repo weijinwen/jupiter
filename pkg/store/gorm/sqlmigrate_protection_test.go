@@ -13,7 +13,7 @@ func TestMigrationDirtyRecovery(t *testing.T) {
 	name, db, dir := changeDB(t, "")
 	ctx := t.Context()
 	changeFile(t, dir, 1)
-	writeSQLMigration(t, dir, "2_add.sql", "-- +goose NO TRANSACTION\n-- +goose Up\nINSERT INTO t1 VALUES (1);\nINSERT INTO missing VALUES (1);\n-- +goose Down\nDELETE FROM t1;\n")
+	writeSQLMigration(t, dir, "2_add.sql", "--+goose NO TRANSACTION\n-- +goose Up\nINSERT INTO t1 VALUES (1);\nINSERT INTO missing VALUES (1);\n-- +goose Down\nDELETE FROM t1;\n")
 	changeFile(t, dir, 3)
 	require.ErrorContains(t, RunSQLMigrations(ctx, name), "missing")
 	countRows(t, db, "t1", 1)
@@ -50,7 +50,7 @@ func TestMigrationGuardMustPersist(t *testing.T) {
 
 func TestMigrationLint(t *testing.T) {
 	resetSQLMigrationRegistry(t)
-	const src = "-- +goose Up\nALTER TABLE foo ADD COLUMN a TEXT;\nDELETE FROM foo WHERE id=1;\n-- +goose Down\nTRUNCATE TABLE foo;\n"
+	const src = "--+goose Up\nALTER TABLE foo ADD COLUMN a TEXT;\nDELETE FROM foo WHERE id=1;\n--+goose Down\nTRUNCATE TABLE foo;\n"
 	files := fstest.MapFS{"1_foo.sql": {Data: []byte(src)}}
 	require.NoError(t, AddSQLMigrations("offline", files, WithSQLMigrationLint("block")))
 	var out bytes.Buffer

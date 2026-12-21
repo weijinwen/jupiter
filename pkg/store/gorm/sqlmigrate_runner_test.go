@@ -346,6 +346,10 @@ func TestSQLMigrationStatusReportsInvalidHistory(t *testing.T) {
 	db := StdConfig("status-invalid-history").MustSingleton()
 	t.Cleanup(func() { closeTestDB(t, db) })
 	require.NoError(t, db.Exec("CREATE TABLE goose_db_version (version_id INTEGER)").Error)
+	require.NoError(t, db.Exec(`CREATE TABLE goose_db_version_dirty (
+		guard_id INTEGER PRIMARY KEY, version_id INTEGER, batch_id TEXT, direction TEXT, filename TEXT
+	)`).Error)
+	require.NoError(t, db.Exec("INSERT INTO goose_db_version_dirty VALUES (1, 202612170001, 'test-batch', 'up', '202612170001_init.sql')").Error)
 	dir := t.TempDir()
 	writeSQLMigration(t, dir, "202612170001_init.sql", "-- +goose Up\nSELECT 1;\n")
 	require.NoError(t, AddSQLMigrations("status-invalid-history", os.DirFS(dir)))
@@ -354,6 +358,11 @@ func TestSQLMigrationStatusReportsInvalidHistory(t *testing.T) {
 	require.ErrorContains(t, err, "no such column: tstamp")
 	require.Len(t, statuses, 1)
 	assert.Empty(t, statuses[0].Migrations)
+	assert.Contains(t, statuses[0].Dirty, "batch=test-batch")
+	var output bytes.Buffer
+	require.ErrorContains(t, WriteSQLMigrationStatus(t.Context(), &output), "no such column: tstamp")
+	assert.Contains(t, output.String(), "batch=test-batch")
+	assert.Contains(t, output.String(), "no such column: tstamp")
 }
 
 func TestSQLMigrationMySQLLockPoolUsesCachedConnection(t *testing.T) {

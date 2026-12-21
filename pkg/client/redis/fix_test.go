@@ -118,6 +118,7 @@ func TestInterceptorChain_FixedHookOutermost(t *testing.T) {
 
 	// 与 go-redis hooksMixin.withProcessHook 一致：从后向前包装，先注册的在外层
 	hook := redis.ProcessHook(func(ctx context.Context, cmd redis.Cmder) error {
+		time.Sleep(time.Millisecond)
 		return nil
 	})
 	hooks := []*interceptor{fixed, metricHook}

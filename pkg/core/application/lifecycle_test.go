@@ -157,8 +157,13 @@ func TestConcurrentServeAndStop(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			srv := &MockServer{name: "s", scheme: "http"}
-			srv.On("Stop").Return(nil).Maybe()
-			_ = app.Serve(srv)
+			srv.On("Stop").Return(nil).Once()
+			if err := app.Serve(srv); err != nil {
+				assert.ErrorIs(t, err, ErrStopped)
+				return
+			}
+			<-app.stopped
+			srv.AssertExpectations(t)
 		}()
 	}
 	wg.Add(1)
@@ -174,7 +179,28 @@ func TestRunAfterStopReturnsErrStopped(t *testing.T) {
 	require.NoError(t, app.Stop())
 
 	srv := &MockServer{name: "late", scheme: "http"}
+	require.ErrorIs(t, app.Serve(srv), ErrStopped)
 	require.ErrorIs(t, app.Run(srv), ErrStopped)
+	srv.AssertNotCalled(t, "Serve")
+}
+
+func TestRunDoesNotStartServersWhenStoppedInBeforeRun(t *testing.T) {
+	app := DefaultApp()
+	srv := &MockServer{name: "http", scheme: "http"}
+	srv.On("Stop").Return(assert.AnError).Once()
+	var armed atomic.Bool
+	armed.Store(true)
+	hooks.Register(hooks.Stage_BeforeRun, func() {
+		if armed.CompareAndSwap(true, false) {
+			_ = app.Stop()
+		}
+	})
+	t.Cleanup(func() { armed.Store(false) })
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- app.Run(srv) }()
+	require.ErrorIs(t, waitRun(t, errCh), assert.AnError)
+	require.ErrorIs(t, app.startServers(), ErrStopped)
 	srv.AssertNotCalled(t, "Serve")
 }
 
