@@ -1,5 +1,10 @@
 # Changelog
 
+## [v1.9.5] - 2026-12-23
+
+- **Worker 支持指定 PostgreSQL schema**。在 `[jupiter.cron.worker]` 中设置 `schema = "ops"`，即可复用 `store` 指定的数据源，将五张 Worker 内部表建在已有的 `ops` schema 中。留空时沿用数据源的 `search_path`。
+- 独立部署命令可调用 `cfg.MigrateTaskStore()`，按调度器配置的数据源、表前缀和 schema 建表或升级。已有 Worker 表及数据需要按实际情况迁移到新指定的 schema。详见 [Worker 配置](docs/worker.md#日志存储与任务管理)。
+
 ## [v1.9.3] - 2026-12-20
 
 - **SQL 迁移不兼容变更**　移除文件生成、基线登记、手动解除脏状态、指定版本升降级、回滚、回滚预览、版本查询和历史查询的命令及对应 Go API。迁移仅执行待应用文件的 Up。已有版本、校验和与审计记录继续有效，旧基线表不再维护。非事务迁移中断后请按[恢复说明](docs/stores.md#迁移中断与恢复)处理。
