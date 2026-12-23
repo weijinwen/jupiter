@@ -184,10 +184,10 @@ type taskStore struct {
 // newTaskStore 按数据源名创建存储，并自动建表。
 // name 为 [jupiter.database.<name>] 的配置名。
 func newTaskStore(name, tablePrefix string) (*taskStore, error) {
-	return openTaskStore(name, tablePrefix, "auto")
+	return openTaskStore(name, tablePrefix, "auto", "")
 }
 
-func openTaskStore(name, tablePrefix, mode string) (*taskStore, error) {
+func openTaskStore(name, tablePrefix, mode, schema string) (*taskStore, error) {
 	key := constant.ConfigKey("database." + name)
 	val, ok := singleton.Load(constant.ModuleStoreGorm, key)
 	if !ok || val == nil {
@@ -201,6 +201,15 @@ func openTaskStore(name, tablePrefix, mode string) (*taskStore, error) {
 	prefix := sanitizeIdentifier(tablePrefix)
 	if prefix == "" {
 		prefix = "m_"
+	}
+	if schema != "" {
+		if db.Dialector.Name() != "postgres" {
+			return nil, fmt.Errorf("worker schema requires a PostgreSQL datasource")
+		}
+		if len(schema) > 63 || sanitizeIdentifier(schema) != schema {
+			return nil, fmt.Errorf("invalid worker schema: %q", schema)
+		}
+		prefix = schema + "." + prefix
 	}
 	store := &taskStore{
 		db:            db,
@@ -243,7 +252,7 @@ func (t *taskStore) quote(name string) string {
 	if t.db.Dialector.Name() == "mysql" {
 		return "`" + name + "`"
 	}
-	return `"` + name + `"`
+	return `"` + strings.ReplaceAll(name, ".", `"."`) + `"`
 }
 
 // migrate 自动创建日志表与状态表（CREATE TABLE IF NOT EXISTS），支持 MySQL/PostgreSQL/SQLite
@@ -305,9 +314,9 @@ func (t *taskStore) migrate() error {
   "create_at" BIGINT NOT NULL DEFAULT 0
 )`, logTable),
 			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("task", "create_at")`,
-				t.quote(t.logTable+"_task_create_idx"), logTable),
+				t.quote(workerIndexName(t.logTable, "_task_create_idx")), logTable),
 			fmt.Sprintf(`CREATE INDEX IF NOT EXISTS %s ON %s ("create_at")`,
-				t.quote(t.logTable+"_create_at_idx"), logTable),
+				t.quote(workerIndexName(t.logTable, "_create_at_idx")), logTable),
 			fmt.Sprintf(`CREATE TABLE IF NOT EXISTS %s (
   "id" BIGSERIAL PRIMARY KEY,
   "task" VARCHAR(128) NOT NULL DEFAULT '',
@@ -412,7 +421,7 @@ func (t *taskStore) migrate() error {
 		{t.logTable, "_stop_idx", "idx_session_stop", "session_id, status, stop_requested"},
 		{t.changeTable, "_task_idx", "idx_task_change", "task, id"},
 	} {
-		index := idx.table + idx.suffix
+		index := workerIndexName(idx.table, idx.suffix)
 		if dialect == "mysql" {
 			index = idx.mysql
 		}
@@ -424,6 +433,14 @@ func (t *taskStore) migrate() error {
 		}
 	}
 	return nil
+}
+
+// PostgreSQL 将索引建在表所在的 schema，CREATE INDEX 的索引名只使用本地名称。
+func workerIndexName(table, suffix string) string {
+	if _, base, qualified := strings.Cut(table, "."); qualified {
+		table = base
+	}
+	return table + suffix
 }
 
 func (t *taskStore) ensureColumn(table, name, definition string) error {

@@ -67,7 +67,7 @@ func TestWorkerInstanceLifecycle(t *testing.T) {
 	a.Stop()
 	check(false, true)
 	require.NoError(t, store.db.Migrator().DropTable(store.instanceTable))
-	_, err := openTaskStore(cfg.Store, cfg.TablePrefix, "validate")
+	_, err := openTaskStore(cfg.Store, cfg.TablePrefix, "validate", "")
 	require.ErrorContains(t, err, "team_worker_instances")
 	require.False(t, store.db.Migrator().HasTable(store.instanceTable))
 }

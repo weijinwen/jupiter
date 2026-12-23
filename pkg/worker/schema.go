@@ -12,6 +12,12 @@ func MigrateTaskStore(name, tablePrefix string) error {
 	return err
 }
 
+// MigrateTaskStore 使用调度器配置的数据源、表前缀和 schema 显式创建或升级 Worker 表。
+func (c *SchedulerConfig) MigrateTaskStore() error {
+	_, err := openTaskStore(c.Store, c.TablePrefix, "auto", c.Schema)
+	return err
+}
+
 func (c *SchedulerConfig) validateSchemaMode() error {
 	switch c.SchemaMode {
 	case "", "auto", "validate", "manual":

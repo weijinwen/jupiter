@@ -84,6 +84,8 @@ type SchedulerConfig struct {
 	HostName string `json:"hostName" toml:"hostName"`
 	// TablePrefix 日志表与状态表的表名前缀，默认 m_
 	TablePrefix string `json:"tablePrefix" toml:"tablePrefix"`
+	// Schema 指定 PostgreSQL Worker 表所在的 schema，留空时使用数据源的 search_path。
+	Schema string `json:"schema" toml:"schema"`
 	// SchemaMode 控制任务表结构管理，支持 auto（默认）、validate、manual。
 	SchemaMode string `json:"schemaMode" toml:"schemaMode"`
 	// Tasks 任务名（即 worker 命令名）到调度配置的映射
@@ -308,7 +310,7 @@ func (s *Scheduler) initStore() (*taskStore, error) {
 	if s.config.Store == "" {
 		return nil, nil
 	}
-	store, err := openTaskStore(s.config.Store, s.config.TablePrefix, s.config.SchemaMode)
+	store, err := openTaskStore(s.config.Store, s.config.TablePrefix, s.config.SchemaMode, s.config.Schema)
 	if err != nil {
 		return nil, fmt.Errorf("%w: configured datasource %q is unavailable: %w", errTaskStore, s.config.Store, err)
 	}
